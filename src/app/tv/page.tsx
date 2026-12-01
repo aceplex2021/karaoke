@@ -82,6 +82,7 @@ function TVModePageContent() {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [showUpNextBanner, setShowUpNextBanner] = useState(false); // v4.5.1: Stable banner visibility
+  const [showIntroBanner, setShowIntroBanner] = useState(false); // Singer intro flying banner (3 passes at song start)
   const [showGoHomeButton, setShowGoHomeButton] = useState(false); // Phase 1: Show "Go Home" button for expired rooms
   
   // Prevent stale refresh overwrites
@@ -115,6 +116,15 @@ function TVModePageContent() {
   useEffect(() => {
     if (currentSong?.id) {
       playingQueueItemIdRef.current = currentSong.id;
+    }
+  }, [currentSong?.id]);
+
+  // Singer intro banner: remount/restart 3 passes when a new song starts
+  useEffect(() => {
+    if (currentSong?.id) {
+      setShowIntroBanner(true);
+    } else {
+      setShowIntroBanner(false);
     }
   }, [currentSong?.id]);
 
@@ -330,6 +340,31 @@ function TVModePageContent() {
           else videoRef.current?.play().catch(() => {});
         }, Math.max(0, resumeAtServerMs - serverNow()));
       }
+    },
+    [publishAnchor]
+  );
+
+  /** PRIMARY: seek (scrub / ±10s) then republish anchor so Model 2 secondaries re-lock. */
+  const seekPrimary = useCallback(
+    (rawTime: number) => {
+      if (!isPrimaryTVRef.current) return;
+      const yt = youtubePlayerRef.current;
+      const video = videoRef.current;
+      let dur = 0;
+      if (yt) dur = yt.getDuration() || 0;
+      else if (video && Number.isFinite(video.duration)) dur = video.duration;
+      const clamped =
+        dur > 0 ? Math.max(0, Math.min(rawTime, Math.max(0, dur - 0.25))) : Math.max(0, rawTime);
+      if (yt) {
+        yt.seekTo(clamped);
+      } else if (video) {
+        video.currentTime = clamped;
+      } else {
+        return;
+      }
+      setCurrentTime(clamped);
+      // Pass t explicitly — YouTube getCurrentTime() can lag briefly after seekTo
+      publishAnchor('manual-seek', { t: clamped });
     },
     [publishAnchor]
   );
@@ -1576,6 +1611,8 @@ function TVModePageContent() {
             }}
             onStateChange={(state) => {
               ytPlayerStateRef.current = state;
+              if (state === 1) setIsPlaying(true);
+              else if (state === 2 || state === 0) setIsPlaying(false);
               // Primary: play/pause transitions → pause anchor / scheduled resume
               if (isPrimaryTVRef.current && (state === 1 || state === 2)) {
                 handlePrimaryPlayStateChange(state === 1);
@@ -1732,13 +1769,14 @@ function TVModePageContent() {
         </div>
       )}
 
-      {/* TV Mode Badge - Top Left (v4.3): single dropdown for Primary/Secondary */}
+      {/* TV Mode Badge - Top middle (v4.3): single dropdown for Primary/Secondary */}
       {appConfig.commercialMode && (
         <div
           style={{
             position: 'absolute',
             top: '1rem',
-            left: '1rem',
+            left: '50%',
+            transform: 'translateX(-50%)',
             background: isPrimaryTV
               ? 'linear-gradient(135deg, rgba(0, 255, 0, 0.9), rgba(0, 200, 0, 0.9))'
               : 'linear-gradient(135deg, rgba(100, 100, 100, 0.9), rgba(60, 60, 60, 0.9))',
@@ -1884,51 +1922,84 @@ function TVModePageContent() {
         </div>
       )}
 
-      {/* Controls Overlay — primary only (secondary is view-only follower) */}
-      {isPrimaryTV && showControls && currentSong && !needsUserInteraction && !isYouTubeSong && (
+      {/* Singer intro flying banner — 3 passes at new song start */}
+      {showIntroBanner && currentSong && (
+        <div
+          className="kara-intro-track"
+          style={{
+            position: 'absolute',
+            top: '1.25rem',
+            left: 0,
+            right: 0,
+            zIndex: 3500,
+            pointerEvents: 'none',
+          }}
+        >
+          <div
+            key={`intro-${currentSong.id}`}
+            className="kara-intro-marquee"
+            onAnimationEnd={() => setShowIntroBanner(false)}
+          >
+            <div className="kara-intro-pill">
+              <span style={{ textTransform: 'uppercase', letterSpacing: '0.1em', fontWeight: 900 }}>NOW PLAYING</span>
+              <span>{currentSong.title || 'Unknown Song'}</span>
+              <span style={{ fontSize: '1.8rem' }}>👤</span>
+              <span>{currentSong.user_name || 'Guest'}</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Primary transport bar — always visible while a song is loaded (YouTube + HTML5) */}
+      {isPrimaryTV && currentSong && !needsUserInteraction && (
         <div
           style={{
             position: 'absolute',
-            bottom: '10px',
+            bottom: 0,
             left: 0,
             right: 0,
-            background: 'linear-gradient(to top, rgba(0,0,0,0.9), transparent)',
-            padding: '0.75rem 1rem 0.75rem 1rem',
+            background: 'linear-gradient(to top, rgba(0,0,0,0.85), rgba(0,0,0,0.45) 70%, transparent)',
+            padding: '0.5rem 0.75rem 0.65rem',
             zIndex: 1000,
-            paddingBottom: '1rem',
           }}
           onClick={(e) => e.stopPropagation()}
         >
-          {/* Controls Row */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '0.5rem' }}>
-            {/* Play/Pause Button */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            {/* Play/Pause — reuses existing primary pause/resume anchor paths via player events */}
             <button
+              type="button"
+              aria-label={isPlaying ? 'Pause' : 'Play'}
               onClick={async () => {
-                if (videoRef.current && !playbackLockRef.current) {
-                  playbackLockRef.current = true; // v4.7.1: Lock to prevent race conditions
-                  const video = videoRef.current;
-                  try {
-                    // Check actual video state, not just isPlaying state
+                if (playbackLockRef.current) return;
+                playbackLockRef.current = true;
+                try {
+                  if (isYouTubeSong && youtubePlayerRef.current) {
+                    const state = youtubePlayerRef.current.getPlayerState();
+                    if (state === 1) {
+                      youtubePlayerRef.current.pause();
+                    } else {
+                      youtubePlayerRef.current.play();
+                    }
+                  } else if (videoRef.current) {
+                    const video = videoRef.current;
                     if (video.paused) {
-                      // Video is paused, play it
                       await video.play();
                       setIsPlaying(true);
                     } else {
-                      // Video is playing, pause it
                       video.pause();
                       setIsPlaying(false);
                     }
-                  } catch (err) {
-                    console.error('[tv] Play/pause failed:', err);
-                  } finally {
-                    playbackLockRef.current = false; // Release lock
                   }
+                } catch (err) {
+                  console.error('[tv] Play/pause failed:', err);
+                } finally {
+                  playbackLockRef.current = false;
                 }
               }}
               style={{
-                fontSize: '1.5rem',
-                width: '36px',
-                height: '36px',
+                fontSize: '1.35rem',
+                width: '32px',
+                height: '32px',
                 background: 'transparent',
                 color: 'white',
                 border: 'none',
@@ -1937,239 +2008,222 @@ function TVModePageContent() {
                 alignItems: 'center',
                 justifyContent: 'center',
                 borderRadius: '50%',
-                transition: 'background 0.2s',
                 flexShrink: 0,
               }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.background = 'rgba(255,255,255,0.2)';
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.background = 'transparent';
-              }}
             >
-              {videoRef.current && !videoRef.current.paused ? '⏸' : '▶'}
+              {isPlaying ? '⏸' : '▶'}
             </button>
 
-            {/* Play Next Button */}
             <button
+              type="button"
+              aria-label="Skip back 10 seconds"
+              onClick={() => seekPrimary(currentTime - 10)}
+              style={{
+                fontSize: '0.85rem',
+                padding: '0.25rem 0.45rem',
+                background: 'rgba(255,255,255,0.15)',
+                color: 'white',
+                border: 'none',
+                borderRadius: '4px',
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              −10s
+            </button>
+
+            <button
+              type="button"
+              aria-label="Skip forward 10 seconds"
+              onClick={() => seekPrimary(currentTime + 10)}
+              style={{
+                fontSize: '0.85rem',
+                padding: '0.25rem 0.45rem',
+                background: 'rgba(255,255,255,0.15)',
+                color: 'white',
+                border: 'none',
+                borderRadius: '4px',
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              +10s
+            </button>
+
+            <button
+              type="button"
               onClick={handleManualAdvance}
               disabled={!currentSong && queue.length === 0}
               style={{
-                fontSize: '1rem',
-                padding: '0.4rem 0.8rem',
+                fontSize: '0.9rem',
+                padding: '0.3rem 0.65rem',
                 background: (currentSong || queue.length > 0) ? 'rgba(255,255,255,0.2)' : 'rgba(128,128,128,0.3)',
                 color: 'white',
                 border: 'none',
                 borderRadius: '4px',
                 cursor: (currentSong || queue.length > 0) ? 'pointer' : 'not-allowed',
-                transition: 'all 0.2s',
                 flexShrink: 0,
-              }}
-              onMouseEnter={(e) => {
-                if (currentSong || queue.length > 0) {
-                  e.currentTarget.style.background = 'rgba(255, 255, 255, 0.3)';
-                }
-              }}
-              onMouseLeave={(e) => {
-                if (currentSong || queue.length > 0) {
-                  e.currentTarget.style.background = 'rgba(255,255,255,0.2)';
-                }
               }}
             >
               ⏭️ Next
             </button>
 
-            {/* Volume Control */}
-            <div
-              style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}
-              onMouseEnter={() => setShowVolumeSlider(true)}
-              onMouseLeave={() => setShowVolumeSlider(false)}
-            >
-              <button
-                onClick={() => {
-                  if (videoRef.current) {
-                    const newVolume = volume > 0 ? 0 : 1;
-                    videoRef.current.volume = newVolume;
-                    setVolume(newVolume);
-                  }
-                }}
-                style={{
-                  fontSize: '1.3rem',
-                  background: 'transparent',
-                  border: 'none',
-                  color: 'white',
-                  cursor: 'pointer',
-                  padding: '0.25rem',
-                  width: '36px',
-                  height: '36px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
+            {/* HTML5-only volume */}
+            {!isYouTubeSong && (
+              <div
+                style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexShrink: 0 }}
+                onMouseEnter={() => setShowVolumeSlider(true)}
+                onMouseLeave={() => setShowVolumeSlider(false)}
               >
-                {volume === 0 ? '🔇' : volume < 0.5 ? '🔉' : '🔊'}
-              </button>
-              {showVolumeSlider && (
-                <input
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.01"
-                  value={volume}
-                  onChange={(e) => {
-                    const newVolume = parseFloat(e.target.value);
+                <button
+                  type="button"
+                  onClick={() => {
                     if (videoRef.current) {
+                      const newVolume = volume > 0 ? 0 : 1;
                       videoRef.current.volume = newVolume;
                       setVolume(newVolume);
                     }
                   }}
-                  style={{ width: '80px' }}
-                />
-              )}
-            </div>
-
-            {/* Time Duration Display - YouTube style on right */}
-            {duration > 0 && (
-              <div style={{ 
-                color: 'white', 
-                fontSize: '0.9rem', 
-                opacity: 0.9, 
-                whiteSpace: 'nowrap',
-                fontFamily: 'monospace',
-                marginLeft: 'auto',
-                flexShrink: 0,
-              }}>
-                {formatTime(currentTime)} / {formatTime(duration)}
+                  style={{
+                    fontSize: '1.15rem',
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'white',
+                    cursor: 'pointer',
+                    width: '32px',
+                    height: '32px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  {volume === 0 ? '🔇' : volume < 0.5 ? '🔉' : '🔊'}
+                </button>
+                {showVolumeSlider && (
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    value={volume}
+                    onChange={(e) => {
+                      const newVolume = parseFloat(e.target.value);
+                      if (videoRef.current) {
+                        videoRef.current.volume = newVolume;
+                        setVolume(newVolume);
+                      }
+                    }}
+                    style={{ width: '70px' }}
+                  />
+                )}
               </div>
             )}
 
-            {/* Fullscreen Button */}
-            <button
-              onClick={async () => {
-                try {
-                  if (!isFullscreen) {
-                    if (videoRef.current?.requestFullscreen) {
-                      await videoRef.current.requestFullscreen();
-                    } else if ((videoRef.current as any)?.webkitRequestFullscreen) {
-                      await (videoRef.current as any).webkitRequestFullscreen();
-                    } else if ((videoRef.current as any)?.mozRequestFullScreen) {
-                      await (videoRef.current as any).mozRequestFullScreen();
-                    }
-                  } else {
-                    if (document.exitFullscreen) {
+            <div
+              style={{
+                color: 'white',
+                fontSize: '0.85rem',
+                opacity: 0.9,
+                whiteSpace: 'nowrap',
+                fontFamily: 'monospace',
+                flexShrink: 0,
+              }}
+            >
+              {formatTime(currentTime)} / {formatTime(duration)}
+            </div>
+
+            {/* Scrubber */}
+            <input
+              type="range"
+              min={0}
+              max={duration > 0 ? duration : 0}
+              step={0.1}
+              value={duration > 0 ? Math.min(currentTime, duration) : 0}
+              disabled={!(duration > 0)}
+              onChange={(e) => {
+                const t = parseFloat(e.target.value);
+                if (!Number.isFinite(t)) return;
+                seekPrimary(t);
+              }}
+              style={{
+                flex: 1,
+                minWidth: '80px',
+                accentColor: '#ff0000',
+                cursor: duration > 0 ? 'pointer' : 'default',
+              }}
+            />
+
+            {/* HTML5-only fullscreen */}
+            {!isYouTubeSong && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    if (!isFullscreen) {
+                      if (videoRef.current?.requestFullscreen) {
+                        await videoRef.current.requestFullscreen();
+                      } else if ((videoRef.current as any)?.webkitRequestFullscreen) {
+                        await (videoRef.current as any).webkitRequestFullscreen();
+                      } else if ((videoRef.current as any)?.mozRequestFullScreen) {
+                        await (videoRef.current as any).mozRequestFullScreen();
+                      }
+                    } else if (document.exitFullscreen) {
                       await document.exitFullscreen();
                     } else if ((document as any).webkitExitFullscreen) {
                       await (document as any).webkitExitFullscreen();
                     } else if ((document as any).mozCancelFullScreen) {
                       await (document as any).mozCancelFullScreen();
                     }
+                  } catch (err) {
+                    console.error('Failed to toggle fullscreen:', err);
                   }
-                } catch (err) {
-                  console.error('Failed to toggle fullscreen:', err);
-                }
-              }}
-              style={{
-                fontSize: '1.2rem',
-                padding: '0.5rem',
-                background: 'transparent',
-                border: 'none',
-                color: 'white',
-                cursor: 'pointer',
-                flexShrink: 0,
-                width: '36px',
-                height: '36px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              {isFullscreen ? '⤓' : '⤢'}
-            </button>
-          </div>
-
-          {/* Progress Bar - YouTube style below buttons */}
-          {duration > 0 && (
-            <div
-              style={{
-                width: '100%',
-                height: '4px',
-                cursor: 'pointer',
-                position: 'relative',
-                marginTop: '0.5rem',
-              }}
-              onClick={(e) => {
-                if (videoRef.current && duration > 0) {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const clickX = e.clientX - rect.left;
-                  const percentage = clickX / rect.width;
-                  const newTime = percentage * duration;
-                  videoRef.current.currentTime = newTime;
-                  setCurrentTime(newTime);
-                }
-              }}
-            >
-              <div
+                }}
                 style={{
-                  width: '100%',
-                  height: '100%',
-                  background: 'rgba(255,255,255,0.2)',
-                  borderRadius: '2px',
-                  position: 'relative',
+                  fontSize: '1.1rem',
+                  padding: '0.35rem',
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'white',
+                  cursor: 'pointer',
+                  flexShrink: 0,
+                  width: '32px',
+                  height: '32px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
                 }}
               >
-                <div
-                  style={{
-                    width: `${duration > 0 ? (currentTime / duration) * 100 : 0}%`,
-                    height: '100%',
-                    background: '#ff0000',
-                    borderRadius: '2px',
-                  }}
-                />
-                <div
-                  style={{
-                    position: 'absolute',
-                    left: `${duration > 0 ? (currentTime / duration) * 100 : 0}%`,
-                    top: '50%',
-                    transform: 'translate(-50%, -50%)',
-                    width: '12px',
-                    height: '12px',
-                    background: '#ff0000',
-                    borderRadius: '50%',
-                    opacity: showControls ? 1 : 0,
-                    transition: 'opacity 0.2s',
-                    boxShadow: '0 0 4px rgba(0,0,0,0.5)',
-                  }}
-                />
-              </div>
-            </div>
-          )}
+                {isFullscreen ? '⤓' : '⤢'}
+              </button>
+            )}
+          </div>
         </div>
       )}
       </div>
 
-      {/* QR Code - upper left, under Primary/Secondary badge; ~25% smaller */}
+      {/* QR Code — left side, lower + smaller so it clears song title / badge area */}
       {room && (
         <div
           style={{
             position: 'absolute',
-            top: appConfig.commercialMode ? '3.75rem' : '1rem',
+            top: '6.5rem',
             left: '1rem',
             zIndex: 600,
             background: 'rgba(255,255,255,0.95)',
-            padding: '0.35rem',
-            borderRadius: '8px',
+            padding: '0.25rem',
+            borderRadius: '6px',
             display: 'flex',
             flexDirection: 'column',
             alignItems: 'center',
-            gap: '0.15rem',
+            gap: '0.1rem',
             boxShadow: '0 2px 8px rgba(0,0,0,0.3)',
           }}
         >
-          <div style={{ fontSize: '0.7rem', fontWeight: 'bold', textAlign: 'center', color: '#333', letterSpacing: '0.08em' }}>
+          <div style={{ fontSize: '0.6rem', fontWeight: 'bold', textAlign: 'center', color: '#333', letterSpacing: '0.06em' }}>
             {room.room_code}
           </div>
-          <div style={{ padding: '0.15rem', display: 'flex', justifyContent: 'center', alignItems: 'center', background: 'white', borderRadius: '4px' }}>
-            <QRCode url={getQRCodeUrl(room.room_code)} size={60} />
+          <div style={{ padding: '0.1rem', display: 'flex', justifyContent: 'center', alignItems: 'center', background: 'white', borderRadius: '4px' }}>
+            <QRCode url={getQRCodeUrl(room.room_code)} size={48} />
           </div>
         </div>
       )}

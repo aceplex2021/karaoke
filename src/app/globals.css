@@ -302,3 +302,32 @@ select {
   font-weight: bold;
 }
 
+/* TV singer intro flying banner — 3 passes at new song start (not green Up Next) */
+.kara-intro-track {
+  overflow: hidden;
+  width: 100%;
+  height: 4.5rem;
+  pointer-events: none;
+}
+
+.kara-intro-marquee {
+  display: inline-block;
+  white-space: nowrap;
+  animation: kara-scroll-left 12s linear 3;
+  backface-visibility: hidden;
+  transform: translateZ(0);
+}
+
+.kara-intro-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 1rem;
+  background: linear-gradient(135deg, rgba(0, 180, 255, 0.95) 0%, rgba(0, 120, 220, 0.95) 100%);
+  color: #fff;
+  padding: 1rem 2rem;
+  border-radius: 50px;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
+  font-size: 1.5rem;
+  font-weight: bold;
+}
+
