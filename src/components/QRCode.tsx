@@ -39,10 +39,37 @@ export default function QRCode({ url, size = 200 }: QRCodeProps) {
     }
   }, [url, size]);
 
+  const compact = size < 100;
   return (
-    <div style={{ display: 'inline-block', padding: '1rem', background: 'white', borderRadius: '8px' }}>
-      <canvas ref={canvasRef} width={size} height={size} />
-      <div style={{ marginTop: '0.5rem', fontSize: '0.9rem', textAlign: 'center', color: '#666' }}>
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: compact ? '0.2rem' : '1rem',
+        background: 'white',
+        borderRadius: '8px',
+        width: '100%',
+        boxSizing: 'border-box',
+      }}
+    >
+      <canvas
+        ref={canvasRef}
+        width={size}
+        height={size}
+        style={{ display: 'block', margin: '0 auto' }}
+      />
+      <div
+        style={{
+          marginTop: compact ? '0.15rem' : '0.5rem',
+          fontSize: compact ? '0.55rem' : '0.9rem',
+          textAlign: 'center',
+          color: '#666',
+          width: '100%',
+          lineHeight: 1.2,
+        }}
+      >
         Scan to join
       </div>
     </div>

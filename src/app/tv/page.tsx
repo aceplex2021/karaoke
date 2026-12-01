@@ -2219,10 +2219,10 @@ function TVModePageContent() {
             boxShadow: '0 2px 8px rgba(0,0,0,0.3)',
           }}
         >
-          <div style={{ fontSize: '0.6rem', fontWeight: 'bold', textAlign: 'center', color: '#333', letterSpacing: '0.06em' }}>
+          <div style={{ fontSize: '0.6rem', fontWeight: 'bold', textAlign: 'center', color: '#333', letterSpacing: '0.06em', width: '100%' }}>
             {room.room_code}
           </div>
-          <div style={{ padding: '0.1rem', display: 'flex', justifyContent: 'center', alignItems: 'center', background: 'white', borderRadius: '4px' }}>
+          <div style={{ width: '100%', display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
             <QRCode url={getQRCodeUrl(room.room_code)} size={48} />
           </div>
         </div>
