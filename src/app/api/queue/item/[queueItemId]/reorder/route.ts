@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/server/lib/supabase';
-import { nudgeQueueItem } from '@/server/lib/queue-order';
+import { nudgeQueueItem, moveQueueItemToTop } from '@/server/lib/queue-order';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,9 +26,9 @@ export async function PATCH(
       );
     }
 
-    if (direction !== 'up' && direction !== 'down') {
+    if (direction !== 'up' && direction !== 'down' && direction !== 'top') {
       return NextResponse.json(
-        { error: 'direction must be "up" or "down"' },
+        { error: 'direction must be "up", "down" or "top"' },
         { status: 400 }
       );
     }
@@ -67,6 +67,33 @@ export async function PATCH(
         { error: 'You can only reorder your own songs (or any song as host)' },
         { status: 403 }
       );
+    }
+
+    // Move-to-top is host-only (regular users must not jump the line)
+    if (direction === 'top') {
+      if (!isHost) {
+        return NextResponse.json(
+          { error: 'Only the host can move songs to the top' },
+          { status: 403 }
+        );
+      }
+
+      const topResult = await moveQueueItemToTop({
+        queueItemId,
+        roomId: queueItem.room_id,
+      });
+
+      if (!topResult.ok) {
+        return NextResponse.json(
+          { error: topResult.error || 'Cannot move to top' },
+          { status: 400 }
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        message: 'Song moved to top',
+      });
     }
 
     // Host uses full-queue adjacency even when moving their own song

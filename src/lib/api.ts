@@ -319,7 +319,7 @@ export const api = {
 
   async reorderQueueItem(
     queueItemId: string,
-    direction: 'up' | 'down',
+    direction: 'up' | 'down' | 'top',
     userId: string,
     roomId?: string
   ): Promise<{ success: boolean; message: string }> {

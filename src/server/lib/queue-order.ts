@@ -102,3 +102,53 @@ export async function nudgeQueueItem(opts: {
   await renumberPendingPositions(roomId);
   return { ok: true };
 }
+
+/**
+ * Move a pending item to the top of the room's queue (host action).
+ * Sets sort_key strictly below the current minimum; inherits the first
+ * item's round_number so RR badges stay with visual slots (mirrors nudge).
+ */
+export async function moveQueueItemToTop(opts: {
+  queueItemId: string;
+  roomId: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const { queueItemId, roomId } = opts;
+
+  const { data: rows, error } = await supabaseAdmin
+    .from('kara_queue')
+    .select('id, user_id, sort_key, position, round_number')
+    .eq('room_id', roomId)
+    .eq('status', 'pending')
+    .order('sort_key', { ascending: true });
+
+  if (error || !rows?.length) {
+    return { ok: false, error: 'Failed to fetch queue' };
+  }
+
+  const pending = rows as PendingRow[];
+  const index = pending.findIndex((r) => r.id === queueItemId);
+  if (index < 0) {
+    return { ok: false, error: 'Queue item not found in pending list' };
+  }
+
+  // Already at the top — nothing to do
+  if (index === 0) {
+    return { ok: true };
+  }
+
+  const first = pending[0];
+  const item = pending[index];
+
+  // Strictly less than the current minimum sort_key (NUMERIC column)
+  const { error: updErr } = await supabaseAdmin
+    .from('kara_queue')
+    .update({
+      sort_key: first.sort_key - 1,
+      round_number: first.round_number ?? item.round_number,
+    })
+    .eq('id', item.id);
+  if (updErr) return { ok: false, error: updErr.message };
+
+  await renumberPendingPositions(roomId);
+  return { ok: true };
+}

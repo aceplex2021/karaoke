@@ -1732,14 +1732,14 @@ export default function RoomPage() {
     }
   };
 
-  const handleReorder = async (queueItemId: string, direction: 'up' | 'down') => {
+  const handleReorder = async (queueItemId: string, direction: 'up' | 'down' | 'top') => {
     if (!user || !room) return;
-    
+
     setReorderingId(queueItemId);
-    
+
     try {
       await api.reorderQueueItem(queueItemId, direction, user.id, room.id);
-      success(`Song moved ${direction === 'up' ? 'up' : 'down'}`);
+      success(direction === 'top' ? 'Song moved to top' : `Song moved ${direction === 'up' ? 'up' : 'down'}`);
       // UI will update on next poll (≤2.5s)
     } catch (err: any) {
       console.error('[handleReorder] Failed to reorder:', err);
@@ -2580,6 +2580,34 @@ export default function RoomPage() {
                     
                     {/* Controls: Up/Down Arrows + Remove Button */}
                     <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexShrink: 0 }}>
+                      {/* Move to Top (host only) */}
+                      {isHost && (
+                        <button
+                          onClick={() => handleReorder(item.id, 'top')}
+                          disabled={reorderingId === item.id || index === 0}
+                          style={{
+                            padding: '0.5rem',
+                            background: index === 0 ? '#f5f5f5' : '#6f42c1',
+                            border: 'none',
+                            borderRadius: '8px',
+                            cursor: (reorderingId === item.id || index === 0) ? 'not-allowed' : 'pointer',
+                            fontSize: '1.2rem',
+                            lineHeight: 1,
+                            minWidth: '44px',
+                            minHeight: '44px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            transition: 'all 0.2s',
+                            opacity: (reorderingId === item.id || index === 0) ? 0.5 : 1,
+                            color: 'white',
+                          }}
+                          title="Move to top"
+                        >
+                          ⏫
+                        </button>
+                      )}
+
                       {/* Up Arrow */}
                       <button
                         onClick={() => handleReorder(item.id, 'up')}
