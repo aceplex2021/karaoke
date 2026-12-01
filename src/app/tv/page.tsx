@@ -11,7 +11,14 @@ import type { Room, QueueItem } from '@/shared/types';
 import { YouTubePlayer, type YouTubePlayerHandle } from '@/components/YouTubePlayer';
 import { appConfig } from '@/lib/config';
 import { extractYouTubeId } from '@/lib/youtube';
-import { connectRoomRealtime, fetchLastPlayhead, postPlayhead } from '@/lib/realtime-client';
+import {
+  connectRoomRealtime,
+  fetchLastPlayhead,
+  postPlayhead,
+  syncServerClock,
+  serverNow,
+  type AnchorPayload,
+} from '@/lib/realtime-client';
 import { isConstrainedTvBrowser } from '@/lib/utils';
 
 /**
@@ -122,18 +129,49 @@ function TVModePageContent() {
     followerSyncedRef.current = followerSynced;
   }, [followerSynced]);
 
+  // Anchor sync (Model 2): shared server clock.
+  // position = anchor.t + (serverNow − anchor.anchorServerMs)/1000 when playing;
+  // frozen at anchor.t when paused. Secondaries conform locally — no chase.
+
+  // Primary
+  const ANCHOR_HEARTBEAT_MS = 30000; // re-post anchor even when on-schedule (late joiners / server restart)
+  const PRIMARY_SELF_CHECK_MS = 2000; // compare own player vs schedule
+  const REANCHOR_DRIFT_SEC = 0.25; // own drift beyond this → re-anchor
+  const RESUME_DELAY_MS = 400; // scheduled-resume lead time
+
+  // Secondary
+  const CONFORM_TICK_MS = 1000; // local-only check; no network
+  const TRAIL_TARGET_SEC = 0.07; // aim: 70ms behind main
+  const NEVER_AHEAD_EPS_SEC = 0.02; // local.t − expected > −0.02 counts as "ahead" → correct
+  const LAG_LIMIT_SEC = 0.40; // behind more than this → correct
+  const LOCK_OK_MIN_SEC = 0.02; // lock success: behind by 20…100ms
+  const LOCK_OK_MAX_SEC = 0.10;
+  const MAX_LOCK_SEEKS = 3;
+  const LOCK_SEEK_SPACING_MS = 1200;
+  const FREERUN_SEEK_COOLDOWN_MS = 3500; // after free-run seek, let YT settle before another
+  const SEEK_COMP_INIT_SEC = 0.35; // initial YouTube seek-latency estimate
+  const SEEK_COMP_MIN_SEC = 0.0;
+  const SEEK_COMP_MAX_SEC = 1.5;
+  const SEEK_COMP_ALPHA = 0.5; // EMA weight for new measurement
+  const ANCHOR_POLL_MS = 20000; // backup poll for missed SSE
+
+  const CLOCK_SYNC_REFRESH_MS = 5 * 60 * 1000; // re-sync server clock every 5 min
+  const VISIBILITY_UNSYNC_MS = 2000;
+  const YANK_TO_ZERO_LOCAL_SEC = 2;
+
   const markFollowerUnsynced = useCallback((reason: string) => {
     followerSyncedRef.current = false;
     setFollowerSynced(false);
     lastFollowerSeekAtRef.current = 0;
-    lastKnownPlayheadRef.current = null;
-    awaitingLiveLockRef.current = true;
+    anchorRef.current = null;
+    lockPhaseRef.current = true;
     lockSeekCountRef.current = 0;
-    if (lockVerifyTimerRef.current) {
-      clearTimeout(lockVerifyTimerRef.current);
-      lockVerifyTimerRef.current = null;
+    seekCompRef.current = SEEK_COMP_INIT_SEC;
+    pendingSeekMeasureRef.current = false;
+    if (resumeWakeTimerRef.current) {
+      clearTimeout(resumeWakeTimerRef.current);
+      resumeWakeTimerRef.current = null;
     }
-    songStartedAtRef.current = Date.now();
     console.log('[tv] Secondary unsynced:', reason);
     const yt = youtubePlayerRef.current;
     if (yt) yt.pause();
@@ -141,45 +179,29 @@ function TVModePageContent() {
     if (video && !video.paused) video.pause();
   }, []);
 
-  type PlayheadPayload = {
-    entryId: string;
-    t: number;
-    paused: boolean;
-    wallMs: number;
-    seed?: boolean;
-  };
-
-  // Sparse sync: tight song-start lock (<100ms), then free-run; correct only if >300ms.
-  // Primary posts from onTimeUpdate (Samsung throttles setInterval).
-  const PRIMARY_BURST_MS = 20000; // dense posts only at song start
-  const PRIMARY_BURST_POST_MIN_MS = 1000;
-  const PRIMARY_SPARSE_POST_MIN_MS = 15000;
-  const SYNC_INTERVAL_MS = 2000; // tick often; publishPrimaryPlayhead self-gates
-  const FOLLOWER_POLL_MS = 15000;
-  const DRIFT_CHECK_MS = 10000; // free-run: rare checks
-  const LOCK_POLL_MS = 1000; // while locking song start
-  const FOLLOW_TRAIL_SEC = 0.05; // seek target = main − 50ms
-  const LOCK_OK_SEC = 0.1; // song-start success = within 100ms of trail
-  const SYNC_DRIFT_SEC = 0.3; // free-run: correct only if |error| > 300ms
-  const SEEK_COOLDOWN_MS = 3500; // let YouTube finish buffering after a seek
-  const PLAYHEAD_STALE_MS = 45000;
-  const VISIBILITY_UNSYNC_MS = 2000;
-  const YANK_TO_ZERO_LOCAL_SEC = 2;
-  const MAX_LOCK_SEEKS = 2;
-
   const hiddenAtRef = useRef<number | null>(null);
   const pollDiagAtRef = useRef(0);
-  const lastPrimaryPostAtRef = useRef(0);
-  /** Wall time when current song became active on this TV (burst window) */
-  const songStartedAtRef = useRef(0);
-  /** Last accepted playhead — secondary free-runs against this between broadcasts */
-  const lastKnownPlayheadRef = useRef<PlayheadPayload | null>(null);
-  /** True until song-start lock is within LOCK_OK_SEC of live primary */
-  const awaitingLiveLockRef = useRef(false);
+  /** Secondary: newest accepted anchor — conform tick computes expected position from it */
+  const anchorRef = useRef<AnchorPayload | null>(null);
+  /** True until lock success band reached against a non-seed anchor */
+  const lockPhaseRef = useRef(false);
   const lockSeekCountRef = useRef(0);
-  const lockVerifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  /** Playhead arrived before YouTube/HTML5 player ready — apply on ready */
-  const pendingPlayheadRef = useRef<PlayheadPayload | null>(null);
+  /** Adaptive YouTube seek-latency estimate (per session) */
+  const seekCompRef = useRef(SEEK_COMP_INIT_SEC);
+  /** A playing seek was issued — measure ahead on first conform tick with state 1 */
+  const pendingSeekMeasureRef = useRef(false);
+  /** One-shot timer so scheduled resume starts on time (conform tick is 1s) */
+  const resumeWakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Primary: local copy of last posted anchor (server stamp estimated at POST) */
+  const lastPostedAnchorRef = useRef<AnchorPayload | null>(null);
+  const lastAnchorPostAtRef = useRef(0);
+  /** Primary: entry for which the song-start anchor has been posted */
+  const primaryAnchorEntryRef = useRef<string | null>(null);
+  /** Primary: previous tick — song start = first tick where t advances for a new entry */
+  const primaryLastTickRef = useRef<{ entryId: string; t: number } | null>(null);
+  /** Primary: pending scheduled resume (server ms); hold own player until then */
+  const scheduledResumeAtRef = useRef<number | null>(null);
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const readLocalPlayhead = useCallback((): {
     t: number;
@@ -202,393 +224,397 @@ function TVModePageContent() {
     return null;
   }, []);
 
-  const publishPrimaryPlayhead = useCallback((force = false) => {
-    if (!isPrimaryTVRef.current) return;
-    const now = Date.now();
-    if (!songStartedAtRef.current) songStartedAtRef.current = now;
-    const sinceSong = now - songStartedAtRef.current;
-    const minMs =
-      sinceSong < PRIMARY_BURST_MS
-        ? PRIMARY_BURST_POST_MIN_MS
-        : PRIMARY_SPARSE_POST_MIN_MS;
-    if (!force && now - lastPrimaryPostAtRef.current < minMs) return;
-    const roomId = roomIdRef.current || roomRef.current?.id;
-    const entryId = currentSongRef.current?.id;
-    if (!roomId || !entryId) return;
-    const local = readLocalPlayhead();
-    // Avoid republishing a frozen t:0 after playback has clearly started
-    const t = local?.t ?? 0;
-    if (!force && t < 0.05 && sinceSong > 8000) return;
-    lastPrimaryPostAtRef.current = now;
-    postPlayhead({
-      roomId,
-      entryId,
-      t,
-      paused: local?.paused ?? false,
-      wallMs: now,
-    });
-  }, [readLocalPlayhead]);
+  /** PRIMARY: post a fresh anchor. Gated only by "player ready & entry set". */
+  const publishAnchor = useCallback(
+    (
+      reason: string,
+      opts?: { paused?: boolean; t?: number; resumeAtServerMs?: number }
+    ) => {
+      if (!isPrimaryTVRef.current) return;
+      const roomId = roomIdRef.current || roomRef.current?.id;
+      const entryId = currentSongRef.current?.id;
+      if (!roomId || !entryId) return;
+      const local = readLocalPlayhead();
+      if (!local) return;
+      const t = opts?.t ?? local.t;
+      const paused = opts?.paused ?? local.paused;
+      const resumeAtServerMs = opts?.resumeAtServerMs;
+      // Server stamps the real anchorServerMs on POST; estimate locally for self-check
+      lastPostedAnchorRef.current = {
+        entryId,
+        t,
+        paused,
+        anchorServerMs: resumeAtServerMs ?? serverNow(),
+      };
+      lastAnchorPostAtRef.current = Date.now();
+      console.log('[tv] Publish anchor', {
+        reason,
+        t: t.toFixed(2),
+        paused,
+        ...(resumeAtServerMs != null
+          ? { resumeInMs: Math.round(resumeAtServerMs - serverNow()) }
+          : {}),
+      });
+      postPlayhead({ roomId, entryId, t, paused, resumeAtServerMs });
+    },
+    [readLocalPlayhead]
+  );
 
-  const applyFollowerPlayhead = useCallback((payload: PlayheadPayload) => {
-    if (isPrimaryTVRef.current) return;
-    if (!payload.entryId || !Number.isFinite(payload.t) || payload.t < 0) return;
-
-    const now = Date.now();
-    const wallMs = typeof payload.wallMs === 'number' ? payload.wallMs : now;
-    const ageMs = now - wallMs;
-    const isSeed = payload.seed === true;
-    const currentId = currentSongRef.current?.id;
-    const roomEntryId = roomRef.current?.current_entry_id;
-    // While unsynced, accept room current entry (song-change / refresh race before local song mounts)
-    const entryOk =
-      payload.entryId === currentId ||
-      (!followerSyncedRef.current &&
-        roomEntryId != null &&
-        payload.entryId === roomEntryId);
-    if (!entryOk) {
-      pendingPlayheadRef.current = null;
-      if (now - pollDiagAtRef.current > 5000) {
-        pollDiagAtRef.current = now;
-        console.warn('[tv] Playhead entryId mismatch', {
-          payload: payload.entryId,
-          currentId,
-          roomEntryId,
-        });
+  /** PRIMARY: time tick — post the song-start anchor on the first tick where t advances for a new entry. */
+  const handlePrimaryTick = useCallback(
+    (t: number) => {
+      if (!isPrimaryTVRef.current) return;
+      const entryId = currentSongRef.current?.id;
+      if (!entryId || !Number.isFinite(t)) return;
+      const last = primaryLastTickRef.current;
+      primaryLastTickRef.current = { entryId, t };
+      if (primaryAnchorEntryRef.current === entryId) return;
+      if (last && last.entryId === entryId && t > last.t) {
+        primaryAnchorEntryRef.current = entryId;
+        publishAnchor('song-start');
       }
-      return;
-    }
+    },
+    [publishAnchor]
+  );
 
-    if (ageMs > PLAYHEAD_STALE_MS) {
-      if (followerSyncedRef.current) {
-        if (isSeed || payload.t < 0.5) {
-          awaitingLiveLockRef.current = true;
-          if (now - pollDiagAtRef.current > 10000) {
-            pollDiagAtRef.current = now;
-            console.warn('[tv] Stale seed playhead — waiting for live primary', {
-              ageMs,
-              t: payload.t,
-            });
-          }
+  /** PRIMARY: real play/pause transitions → pause anchor / scheduled resume. */
+  const handlePrimaryPlayStateChange = useCallback(
+    (playing: boolean) => {
+      if (!isPrimaryTVRef.current) return;
+      const entryId = currentSongRef.current?.id;
+      if (!entryId) return;
+      const anchor = lastPostedAnchorRef.current;
+
+      if (!playing) {
+        // Ignore the pause we issue ourselves while holding for a scheduled resume
+        if (scheduledResumeAtRef.current != null) return;
+        // Song not started yet (cued/unstarted) — nothing to anchor
+        if (primaryAnchorEntryRef.current !== entryId) return;
+        if (anchor && anchor.entryId === entryId && anchor.paused) return;
+        publishAnchor('pause', { paused: true });
+        return;
+      }
+
+      // playing === true
+      const resumeAt = scheduledResumeAtRef.current;
+      if (resumeAt != null) {
+        if (serverNow() >= resumeAt) {
+          scheduledResumeAtRef.current = null;
           return;
         }
-        if (now - pollDiagAtRef.current > 15000) {
-          pollDiagAtRef.current = now;
-          console.warn('[tv] Playhead stale — free-running', {
-            ageMs,
-            t: payload.t,
-          });
-        }
+        // Player started before the scheduled time — hold it
+        const yt = youtubePlayerRef.current;
+        if (yt) yt.pause();
+        else videoRef.current?.pause();
         return;
       }
-      if (ageMs > 45000) {
-        console.warn('[tv] Ignoring ancient playhead; waiting for seed/primary', {
-          ageMs,
-          t: payload.t,
+      if (anchor && anchor.entryId === entryId && anchor.paused) {
+        // Resume intent → scheduled resume so all displays start together
+        const resumeAtServerMs = serverNow() + RESUME_DELAY_MS;
+        scheduledResumeAtRef.current = resumeAtServerMs;
+        const yt = youtubePlayerRef.current;
+        if (yt) yt.pause();
+        else videoRef.current?.pause();
+        publishAnchor('resume', {
+          paused: false,
+          t: anchor.t,
+          resumeAtServerMs,
         });
-        return;
+        if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+        resumeTimerRef.current = setTimeout(() => {
+          resumeTimerRef.current = null;
+          if (scheduledResumeAtRef.current !== resumeAtServerMs) return;
+          scheduledResumeAtRef.current = null;
+          const yt2 = youtubePlayerRef.current;
+          if (yt2) yt2.play();
+          else videoRef.current?.play().catch(() => {});
+        }, Math.max(0, resumeAtServerMs - serverNow()));
       }
-      console.warn('[tv] Bootstrapping from stale playhead', {
-        ageMs,
-        t: payload.t,
-      });
-    }
+    },
+    [publishAnchor]
+  );
+
+  /**
+   * SECONDARY: conform the local player to the anchor schedule — LOCAL ONLY, no network.
+   * Runs every CONFORM_TICK_MS and after anchor intake / player ready.
+   */
+  const conformToAnchor = useCallback(() => {
+    if (isPrimaryTVRef.current) return;
+    const anchor = anchorRef.current;
+    if (!anchor?.entryId) return;
+    const currentId = currentSongRef.current?.id;
+    if (anchor.entryId !== currentId) return;
 
     const yt = youtubePlayerRef.current;
     const video = videoRef.current;
-    if (!yt && !(video && video.src)) {
-      pendingPlayheadRef.current = payload;
-      return;
-    }
-
-    pendingPlayheadRef.current = null;
+    // Anchor stays pending until the player is ready
+    if (!yt && !(video && video.src)) return;
 
     const local = readLocalPlayhead();
-    // Free-run: skip while buffering. Lock phase may still seek once buffering ends.
-    if (
-      local?.state === 3 &&
-      followerSyncedRef.current &&
-      !awaitingLiveLockRef.current
-    ) {
-      return;
-    }
+    if (!local) return;
+    const localT = local.t;
+    const now = serverNow();
+    const nowMs = Date.now();
 
-    // Mild age extrapolate so seek lands near where primary is *now*
-    const ageSec =
-      !payload.paused && ageMs > 200 && ageMs < 5000 ? ageMs / 1000 : 0;
-    const mainT = payload.t + ageSec;
-    const target = payload.paused
-      ? mainT
-      : Math.max(0, mainT - FOLLOW_TRAIL_SEC);
-    const localT = local?.t ?? 0;
-    const aheadOfTarget = localT - target;
-    const behindTarget = target - localT;
-    const aheadOfMain = localT - mainT;
-    const firstCatchUp = !followerSyncedRef.current;
-    const locking = awaitingLiveLockRef.current && !isSeed;
-    const absErr = Math.abs(aheadOfTarget);
-
-    // Never yank playing secondary back to ~0 from a late seed / stale t:0
-    if (
-      !firstCatchUp &&
-      target < 0.5 &&
-      localT > YANK_TO_ZERO_LOCAL_SEC &&
-      (isSeed || mainT < 0.5)
-    ) {
-      if (now - pollDiagAtRef.current > 5000) {
-        pollDiagAtRef.current = now;
-        console.warn('[tv] Ignoring yank-to-zero playhead', {
-          local: localT.toFixed(2),
-          target: target.toFixed(2),
-          seed: isSeed,
-        });
-      }
-      return;
-    }
-
-    // Seeds only park readiness — don't thrash seeks on t≈0
-    if (isSeed && followerSyncedRef.current && localT > 1) {
-      lastKnownPlayheadRef.current = payload;
-      awaitingLiveLockRef.current = true;
-      return;
-    }
-
-    // Keep original t/wallMs — drift tick extrapolates from wall; don't double-count age
-    lastKnownPlayheadRef.current = payload;
-
-    // Lock phase: seek only if |error| > 100ms (or first catch-up). Cap seeks.
-    // Free-run: seek only if ahead of main OR behind trail by > 300ms (symmetric).
-    let needsSeek = false;
-    if (firstCatchUp) {
-      needsSeek = true;
-    } else if (locking) {
-      needsSeek =
-        absErr > LOCK_OK_SEC && lockSeekCountRef.current < MAX_LOCK_SEEKS;
-    } else {
-      needsSeek =
-        aheadOfMain > SYNC_DRIFT_SEC || behindTarget > SYNC_DRIFT_SEC;
-    }
-
-    const canSeek =
-      needsSeek &&
-      (firstCatchUp ||
-        locking ||
-        now - lastFollowerSeekAtRef.current >= SEEK_COOLDOWN_MS);
-
-    if (canSeek) {
-      lastFollowerSeekAtRef.current = now;
-      if (locking || firstCatchUp) lockSeekCountRef.current += 1;
-      console.log('[tv] Follow seek', {
-        from: localT.toFixed(2),
-        to: target.toFixed(2),
-        main: mainT.toFixed(2),
-        aheadMain: aheadOfMain.toFixed(2),
-        err: aheadOfTarget.toFixed(2),
-        first: firstCatchUp,
-        locking,
-        seed: isSeed,
-        lockN: lockSeekCountRef.current,
-      });
-      if (yt) yt.seekTo(target);
+    const pauseLocal = () => {
+      if (yt) {
+        if (local.state === 1 || local.state === 3) yt.pause();
+      } else if (video && !video.paused) video.pause();
+    };
+    const playLocal = () => {
+      if (yt) {
+        if (local.state === 2 || local.state === -1 || local.state === 5) yt.play();
+      } else if (video && video.paused) video.play().catch(() => {});
+    };
+    const seekLocal = (target: number) => {
+      const to = Math.max(0, target);
+      if (yt) yt.seekTo(to);
       else if (video) {
         try {
-          video.currentTime = target;
+          video.currentTime = to;
         } catch {
           /* ignore */
         }
       }
-
-      // After lock seek: verify within ~1s; clear lock if <100ms else one more try
-      if ((locking || firstCatchUp) && !isSeed) {
-        if (lockVerifyTimerRef.current) clearTimeout(lockVerifyTimerRef.current);
-        lockVerifyTimerRef.current = setTimeout(() => {
-          lockVerifyTimerRef.current = null;
-          if (isPrimaryTVRef.current || !awaitingLiveLockRef.current) return;
-          const loc = readLocalPlayhead();
-          const known = lastKnownPlayheadRef.current;
-          if (!loc || !known || known.paused) {
-            awaitingLiveLockRef.current = false;
-            return;
-          }
-          const age = Math.max(0, Date.now() - known.wallMs) / 1000;
-          const mainNow = known.t + age;
-          const trail = Math.max(0, mainNow - FOLLOW_TRAIL_SEC);
-          const err = loc.t - trail;
-          if (Math.abs(err) <= LOCK_OK_SEC) {
-            awaitingLiveLockRef.current = false;
-            console.log('[tv] Song-start lock OK', {
-              errMs: (err * 1000).toFixed(0),
-              local: loc.t.toFixed(2),
-              trail: trail.toFixed(2),
-            });
-          } else if (lockSeekCountRef.current < MAX_LOCK_SEEKS) {
-            console.warn('[tv] Lock verify miss — corrective seek', {
-              err: err.toFixed(2),
-              lockN: lockSeekCountRef.current,
-            });
-            applyFollowerPlayhead({
-              ...known,
-              t: mainNow,
-              wallMs: Date.now(),
-              seed: false,
-            });
-          } else {
-            awaitingLiveLockRef.current = false;
-            console.warn('[tv] Lock give-up — free-run', {
-              err: err.toFixed(2),
-            });
-          }
-        }, 1000);
+    };
+    const markSynced = () => {
+      if (!followerSyncedRef.current) {
+        followerSyncedRef.current = true;
+        setFollowerSynced(true);
+        console.log(
+          '[tv] Secondary synced at',
+          localT.toFixed(2),
+          's',
+          lockPhaseRef.current ? '(lock phase)' : ''
+        );
       }
-    } else if (locking && !isSeed && absErr <= LOCK_OK_SEC) {
-      awaitingLiveLockRef.current = false;
-      console.log('[tv] Song-start lock OK (no seek)', {
-        errMs: (aheadOfTarget * 1000).toFixed(0),
-        local: localT.toFixed(2),
-        trail: target.toFixed(2),
-      });
-    } else if (locking && lockSeekCountRef.current >= MAX_LOCK_SEEKS) {
-      awaitingLiveLockRef.current = false;
-      console.warn('[tv] Lock seek cap — free-run', {
-        err: aheadOfTarget.toFixed(2),
-      });
-    } else if (now - pollDiagAtRef.current > 20000) {
-      pollDiagAtRef.current = now;
-      console.log('[tv] Free-run OK', {
-        local: localT.toFixed(2),
-        target: target.toFixed(2),
-        main: mainT.toFixed(2),
-        aheadMain: aheadOfMain.toFixed(2),
-      });
+    };
+
+    // Paused anchor: freeze on the exact frame (paused seek = frame-exact, free)
+    if (anchor.paused) {
+      pauseLocal();
+      if (Math.abs(localT - anchor.t) > 0.05) seekLocal(anchor.t);
+      markSynced();
+      return;
     }
 
-    if (!followerSyncedRef.current) {
-      followerSyncedRef.current = true;
-      setFollowerSynced(true);
-      awaitingLiveLockRef.current = isSeed || mainT < 0.25 || absErr > LOCK_OK_SEC;
-      lockSeekCountRef.current = firstCatchUp && canSeek ? 1 : 0;
-      console.log(
-        '[tv] Secondary synced at',
-        target.toFixed(2),
-        's',
-        awaitingLiveLockRef.current ? '(awaiting song-start lock)' : ''
+    // Scheduled resume pending: hold at anchor.t until the server time arrives
+    if (now < anchor.anchorServerMs) {
+      pauseLocal();
+      if (Math.abs(localT - anchor.t) > 0.05) seekLocal(anchor.t);
+      markSynced();
+      if (!resumeWakeTimerRef.current) {
+        resumeWakeTimerRef.current = setTimeout(() => {
+          resumeWakeTimerRef.current = null;
+          conformToAnchorRef.current();
+        }, Math.max(0, anchor.anchorServerMs - now) + 10);
+      }
+      return;
+    }
+
+    const expected = anchor.t + (now - anchor.anchorServerMs) / 1000;
+
+    // Only toggle play/pause when state differs — yt.play() every tick stresses Smart TVs
+    playLocal();
+    markSynced();
+
+    // Skip measurement/corrections entirely while buffering — including lock phase
+    if (local.state === 3) return;
+
+    const ahead = localT - expected; // negative = behind main
+
+    // Adaptive seek-latency compensation: measure on first playing tick after a seek
+    if (pendingSeekMeasureRef.current && local.state === 1) {
+      pendingSeekMeasureRef.current = false;
+      const next =
+        seekCompRef.current + SEEK_COMP_ALPHA * (-TRAIL_TARGET_SEC - ahead);
+      seekCompRef.current = Math.min(
+        SEEK_COMP_MAX_SEC,
+        Math.max(SEEK_COMP_MIN_SEC, next)
       );
     }
 
-    // Only toggle play/pause when needed — yt.play() every poll stresses Smart TVs
-    if (yt) {
-      const state = local?.state;
-      if (payload.paused) {
-        if (state === 1) yt.pause();
-      } else if (state === 2 || state === -1 || state === 5) {
-        yt.play();
+    const correctiveSeek = (reason: string): boolean => {
+      const target = Math.max(0, expected + seekCompRef.current - TRAIL_TARGET_SEC);
+      // Yank-to-zero guard: a seed/t≈0 anchor never pulls a player >2s in back to the start
+      if (
+        localT > YANK_TO_ZERO_LOCAL_SEC &&
+        target < 0.5 &&
+        (anchor.seed === true || expected < 0.5)
+      ) {
+        if (nowMs - pollDiagAtRef.current > 5000) {
+          pollDiagAtRef.current = nowMs;
+          console.warn('[tv] Ignoring yank-to-zero anchor', {
+            local: localT.toFixed(2),
+            target: target.toFixed(2),
+            seed: anchor.seed === true,
+          });
+        }
+        return false;
       }
-    } else if (video) {
-      if (payload.paused) {
-        if (!video.paused) video.pause();
-      } else if (video.paused) {
-        video.play().catch(() => {});
+      lastFollowerSeekAtRef.current = nowMs;
+      pendingSeekMeasureRef.current = true;
+      console.log('[tv] Conform seek', {
+        reason,
+        from: localT.toFixed(2),
+        to: target.toFixed(2),
+        expected: expected.toFixed(2),
+        aheadMs: (ahead * 1000).toFixed(0),
+        comp: seekCompRef.current.toFixed(2),
+        lockN: lockSeekCountRef.current,
+      });
+      seekLocal(target);
+      return true;
+    };
+
+    if (lockPhaseRef.current) {
+      if (anchor.seed === true) {
+        // Seed anchor: play from the computed position, but hold lock phase
+        // until the primary's live (non-seed) anchor arrives
+        if (
+          (ahead > -NEVER_AHEAD_EPS_SEC || ahead < -LAG_LIMIT_SEC) &&
+          nowMs - lastFollowerSeekAtRef.current >= LOCK_SEEK_SPACING_MS
+        ) {
+          correctiveSeek('seed');
+        }
+        return;
       }
+      if (ahead >= -LOCK_OK_MAX_SEC && ahead <= -LOCK_OK_MIN_SEC) {
+        lockPhaseRef.current = false;
+        lockSeekCountRef.current = 0;
+        console.log('[tv] Anchor lock OK', {
+          errMs: (ahead * 1000).toFixed(0),
+        });
+        return;
+      }
+      if (lockSeekCountRef.current >= MAX_LOCK_SEEKS) {
+        lockPhaseRef.current = false;
+        console.warn('[tv] Lock seek cap — free-run', {
+          aheadMs: (ahead * 1000).toFixed(0),
+        });
+        return;
+      }
+      if (nowMs - lastFollowerSeekAtRef.current >= LOCK_SEEK_SPACING_MS) {
+        if (correctiveSeek('lock')) lockSeekCountRef.current += 1;
+      }
+      return;
+    }
+
+    // Free-run: correct only when ahead (or too close) or lagging > LAG_LIMIT_SEC
+    if (
+      (ahead > -NEVER_AHEAD_EPS_SEC || ahead < -LAG_LIMIT_SEC) &&
+      nowMs - lastFollowerSeekAtRef.current >= FREERUN_SEEK_COOLDOWN_MS
+    ) {
+      correctiveSeek('free-run');
     }
   }, [readLocalPlayhead]);
 
-  // Primary ~15s broadcast; secondary rare poll; lock-phase poll; drift pull only if >300ms
+  const conformToAnchorRef = useRef<() => void>(() => {});
+  conformToAnchorRef.current = conformToAnchor;
+
+  /**
+   * SECONDARY: anchor intake (SSE + backup poll + late-join fetch).
+   * Validates entryId, keeps newest anchorServerMs, then conforms locally.
+   */
+  const applyAnchor = useCallback(
+    (payload: AnchorPayload) => {
+      if (isPrimaryTVRef.current) return;
+      if (!payload.entryId || !Number.isFinite(payload.t) || payload.t < 0) return;
+      const currentId = currentSongRef.current?.id;
+      const roomEntryId = roomRef.current?.current_entry_id;
+      // While unsynced, accept room current entry (song-change / refresh race before local song mounts)
+      const entryOk =
+        payload.entryId === currentId ||
+        (!followerSyncedRef.current &&
+          roomEntryId != null &&
+          payload.entryId === roomEntryId);
+      if (!entryOk) {
+        const now = Date.now();
+        if (now - pollDiagAtRef.current > 5000) {
+          pollDiagAtRef.current = now;
+          console.warn('[tv] Anchor entryId mismatch', {
+            payload: payload.entryId,
+            currentId,
+            roomEntryId,
+          });
+        }
+        return;
+      }
+      const prev = anchorRef.current;
+      // Newest anchorServerMs wins; older anchors ignored unless entryId differs
+      if (
+        prev &&
+        prev.entryId === payload.entryId &&
+        payload.anchorServerMs <= prev.anchorServerMs
+      ) {
+        return;
+      }
+      if (!prev || prev.entryId !== payload.entryId) {
+        lockPhaseRef.current = true;
+        lockSeekCountRef.current = 0;
+      }
+      anchorRef.current = payload;
+      conformToAnchor();
+    },
+    [conformToAnchor]
+  );
+
+  // §3.3 — sync server clock on mount; refresh every 5 min (do not block render)
   useEffect(() => {
-    const roomId = room?.id;
-    if (!roomId) return;
+    void syncServerClock();
+    const id = window.setInterval(() => {
+      void syncServerClock();
+    }, CLOCK_SYNC_REFRESH_MS);
+    return () => window.clearInterval(id);
+  }, []);
 
-    const primaryTick = window.setInterval(() => {
-      publishPrimaryPlayhead();
-    }, SYNC_INTERVAL_MS);
+  // §3.4 — primary self-check + heartbeat
+  useEffect(() => {
+    if (!room?.id || !isPrimaryTV) return;
+    const id = window.setInterval(() => {
+      if (!isPrimaryTVRef.current) return;
+      const last = lastPostedAnchorRef.current;
+      const local = readLocalPlayhead();
+      if (last && local && !local.paused && !last.paused) {
+        const expected =
+          last.t + (serverNow() - last.anchorServerMs) / 1000;
+        if (Math.abs(local.t - expected) > REANCHOR_DRIFT_SEC) {
+          publishAnchor('self-check-drift');
+        }
+      }
+      if (
+        lastPostedAnchorRef.current &&
+        Date.now() - lastAnchorPostAtRef.current > ANCHOR_HEARTBEAT_MS
+      ) {
+        publishAnchor('heartbeat');
+      }
+    }, PRIMARY_SELF_CHECK_MS);
+    return () => window.clearInterval(id);
+  }, [room?.id, isPrimaryTV, publishAnchor, readLocalPlayhead]);
 
-    const pullPlayhead = () => {
+  // §3.5 — secondary conform tick (local only)
+  useEffect(() => {
+    if (!room?.id || isPrimaryTV) return;
+    const id = window.setInterval(() => {
+      conformToAnchorRef.current();
+    }, CONFORM_TICK_MS);
+    return () => window.clearInterval(id);
+  }, [room?.id, isPrimaryTV]);
+
+  // §3.5 — secondary backup poll for missed SSE
+  useEffect(() => {
+    if (!room?.id || isPrimaryTV) return;
+    const roomId = room.id;
+    const pull = () => {
       if (isPrimaryTVRef.current) return;
       fetchLastPlayhead(roomId).then((p) => {
-        if (isPrimaryTVRef.current) return;
-        if (!p?.entryId) {
-          const now = Date.now();
-          if (now - pollDiagAtRef.current > 5000) {
-            pollDiagAtRef.current = now;
-            console.warn('[tv] Playhead poll returned null — is primary posting?');
-          }
-          return;
-        }
-        applyFollowerPlayhead({
-          entryId: p.entryId,
-          t: p.t,
-          paused: p.paused,
-          wallMs: p.wallMs,
-          seed: p.seed,
-        });
+        if (isPrimaryTVRef.current || !p) return;
+        applyAnchor(p);
       });
     };
-
-    const followerTick = window.setInterval(pullPlayhead, FOLLOWER_POLL_MS);
-
-    const lockTick = window.setInterval(() => {
-      if (isPrimaryTVRef.current) return;
-      if (!followerSyncedRef.current || awaitingLiveLockRef.current) {
-        pullPlayhead();
-      }
-    }, LOCK_POLL_MS);
-
-    const driftTick = window.setInterval(() => {
-      if (isPrimaryTVRef.current) return;
-      if (!followerSyncedRef.current || awaitingLiveLockRef.current) return;
-      const known = lastKnownPlayheadRef.current;
-      if (!known?.entryId) return;
-      const local = readLocalPlayhead();
-      if (!local || local.state === 3) return;
-      const ageMs = Date.now() - known.wallMs;
-      const expectedMain = known.paused
-        ? known.t
-        : known.t + Math.max(0, ageMs) / 1000;
-      const expectedTarget = known.paused
-        ? expectedMain
-        : Math.max(0, expectedMain - FOLLOW_TRAIL_SEC);
-      const aheadOfMain = local.t - expectedMain;
-      const behindTarget = expectedTarget - local.t;
-      if (
-        known.seed ||
-        (known.t < 0.5 && ageMs > 10000) ||
-        aheadOfMain > SYNC_DRIFT_SEC ||
-        behindTarget > SYNC_DRIFT_SEC
-      ) {
-        console.warn('[tv] Drift >300ms — requesting main time', {
-          local: local.t.toFixed(2),
-          expected: expectedTarget.toFixed(2),
-          aheadMain: aheadOfMain.toFixed(2),
-        });
-        pullPlayhead();
-      }
-    }, DRIFT_CHECK_MS);
-
-    return () => {
-      window.clearInterval(primaryTick);
-      window.clearInterval(followerTick);
-      window.clearInterval(lockTick);
-      window.clearInterval(driftTick);
-      if (lockVerifyTimerRef.current) {
-        clearTimeout(lockVerifyTimerRef.current);
-        lockVerifyTimerRef.current = null;
-      }
-    };
-  }, [room?.id, publishPrimaryPlayhead, applyFollowerPlayhead, readLocalPlayhead]);
-
-  // Primary: burst-publish on song change so secondary can lock <100ms
-  useEffect(() => {
-    if (!currentSong?.id || !room?.id) return;
-    songStartedAtRef.current = Date.now();
-    if (!isPrimaryTV) return;
-    publishPrimaryPlayhead(true);
-    const burst = window.setInterval(() => {
-      publishPrimaryPlayhead();
-    }, PRIMARY_BURST_POST_MIN_MS);
-    const stop = window.setTimeout(() => window.clearInterval(burst), PRIMARY_BURST_MS);
-    return () => {
-      window.clearInterval(burst);
-      window.clearTimeout(stop);
-    };
-  }, [isPrimaryTV, currentSong?.id, room?.id, publishPrimaryPlayhead]);
+    const id = window.setInterval(pull, ANCHOR_POLL_MS);
+    return () => window.clearInterval(id);
+  }, [room?.id, isPrimaryTV, applyAnchor]);
 
   // Only unsync after a real hide (≥2s), not every focus flicker
   useEffect(() => {
@@ -885,19 +911,22 @@ function TVModePageContent() {
             }
             setQueue(state.queue);
             setUpNext(state.upNext);
-            // New song: secondary pauses until primary posts playhead for new entry
+            // New song: reset anchor/lock; secondary unsyncs until new anchor locks
             if (nextEntryId !== prevEntryId) {
               setSeekOffsetSeconds(0);
               seekOffsetRef.current = 0;
-              pendingPlayheadRef.current = null;
-              lastKnownPlayheadRef.current = null;
-              awaitingLiveLockRef.current = true;
+              anchorRef.current = null;
+              lockPhaseRef.current = true;
               lockSeekCountRef.current = 0;
-              if (lockVerifyTimerRef.current) {
-                clearTimeout(lockVerifyTimerRef.current);
-                lockVerifyTimerRef.current = null;
+              primaryAnchorEntryRef.current = null;
+              primaryLastTickRef.current = null;
+              lastPostedAnchorRef.current = null;
+              lastAnchorPostAtRef.current = 0;
+              scheduledResumeAtRef.current = null;
+              if (resumeTimerRef.current) {
+                clearTimeout(resumeTimerRef.current);
+                resumeTimerRef.current = null;
               }
-              songStartedAtRef.current = Date.now();
               if (!isPrimaryTVRef.current) {
                 markFollowerUnsynced('song change');
               }
@@ -990,15 +1019,9 @@ function TVModePageContent() {
         }, debounceMs);
       },
       onPlayhead: (payload) => {
-        // Primary ignores playhead; skip work on the posting device (Samsung primary)
+        // Primary ignores playhead; secondaries apply the anchor verbatim
         if (isPrimaryTVRef.current || !payload.entryId) return;
-        applyFollowerPlayhead({
-          entryId: payload.entryId,
-          t: payload.t,
-          paused: payload.paused,
-          wallMs: payload.wallMs,
-          seed: payload.seed,
-        });
+        applyAnchor(payload);
       },
       onError: () => {
         errorCount += 1;
@@ -1020,7 +1043,7 @@ function TVModePageContent() {
       }
       unsub();
     };
-  }, [refreshState, applyFollowerPlayhead, startPolling]);
+  }, [refreshState, applyAnchor, startPolling]);
 
   const loadRoom = async (roomId: string) => {
     try {
@@ -1059,19 +1082,24 @@ function TVModePageContent() {
         }
       }
       
-      // Secondary: paused/black until first playhead. Primary starts normally.
+      // Secondary: paused/black until first anchor. Primary starts normally.
       setSeekOffsetSeconds(0);
       seekOffsetRef.current = 0;
       followerSyncedRef.current = isPrimary;
       setFollowerSynced(isPrimary);
       lastFollowerSeekAtRef.current = 0;
-      lastKnownPlayheadRef.current = null;
-      awaitingLiveLockRef.current = !isPrimary;
-      songStartedAtRef.current = Date.now();
+      anchorRef.current = null;
+      lockPhaseRef.current = !isPrimary;
+      lockSeekCountRef.current = 0;
+      seekCompRef.current = SEEK_COMP_INIT_SEC;
+      primaryAnchorEntryRef.current = null;
+      primaryLastTickRef.current = null;
+      lastPostedAnchorRef.current = null;
+      lastAnchorPostAtRef.current = 0;
       if (isPrimary) {
         console.log('[tv] ✅ Primary — clock source for room');
       } else {
-        console.log('[tv] Secondary — paused until primary playhead');
+        console.log('[tv] Secondary — paused until primary anchor');
       }
       setJoinedMidSong(false);
       initialEntryIdRef.current = null;
@@ -1133,10 +1161,13 @@ function TVModePageContent() {
   const handleTimeUpdate = useCallback(() => {
     const currentVideo = videoRef.current;
     if (currentVideo && isFinite(currentVideo.currentTime) && currentVideo.currentTime >= 0) {
+      if (isPrimaryTVRef.current) {
+        handlePrimaryTick(currentVideo.currentTime);
+      }
       // Always update - this is what fullscreen uses
       setCurrentTime(currentVideo.currentTime);
     }
-  }, []);
+  }, [handlePrimaryTick]);
 
   /**
    * Handle playback error - advance to next song
@@ -1523,27 +1554,19 @@ function TVModePageContent() {
             onReady={() => {
               playingQueueItemIdRef.current = currentSong.id;
               console.log('[TV] YouTube player ready, tracking queue item:', currentSong.id);
-              // Secondary: never free-run from 0 — stay paused until primary playhead
-              if (!isPrimaryTVRef.current && !followerSyncedRef.current) {
-                youtubePlayerRef.current?.pause();
-                const pending = pendingPlayheadRef.current;
-                if (pending) {
-                  applyFollowerPlayhead(pending);
+              // Secondary: conform to held anchor, or fetch last anchor for late-join
+              if (!isPrimaryTVRef.current) {
+                if (!followerSyncedRef.current) {
+                  youtubePlayerRef.current?.pause();
+                }
+                if (anchorRef.current) {
+                  conformToAnchor();
                 } else if (room?.id) {
-                  // Refresh mid-song: pull once immediately so we leave Syncing without waiting a poll
                   fetchLastPlayhead(room.id).then((p) => {
-                    if (isPrimaryTVRef.current || !p?.entryId) return;
-                    applyFollowerPlayhead({
-                      entryId: p.entryId,
-                      t: p.t,
-                      paused: p.paused,
-                      wallMs: p.wallMs,
-                      seed: p.seed,
-                    });
+                    if (isPrimaryTVRef.current || !p) return;
+                    applyAnchor(p);
                   });
                 }
-              } else if (isPrimaryTVRef.current) {
-                publishPrimaryPlayhead(true);
               }
             }}
             onEnded={isPrimaryTV ? handleEnded : undefined}
@@ -1553,9 +1576,9 @@ function TVModePageContent() {
             }}
             onStateChange={(state) => {
               ytPlayerStateRef.current = state;
-              // Primary: YT events keep firing when setInterval is throttled on Samsung
+              // Primary: play/pause transitions → pause anchor / scheduled resume
               if (isPrimaryTVRef.current && (state === 1 || state === 2)) {
-                publishPrimaryPlayhead(true);
+                handlePrimaryPlayStateChange(state === 1);
               }
               // If secondary somehow starts playing before sync, force pause
               if (
@@ -1573,9 +1596,9 @@ function TVModePageContent() {
               if (Number.isFinite(dur) && dur > 0) {
                 playerDurationRef.current = dur;
               }
-              // Primary clock: post from media callback (survives Smart TV timer throttling)
-              if (isPrimaryTVRef.current) {
-                publishPrimaryPlayhead();
+              // Primary: first advancing tick posts song-start anchor
+              if (isPrimaryTVRef.current && Number.isFinite(current)) {
+                handlePrimaryTick(current);
               }
               // Throttle React state updates — full TV tree re-render every 250ms kills Smart TVs
               const now = Date.now();
@@ -1605,30 +1628,31 @@ function TVModePageContent() {
             onEnded={isPrimaryTV ? handleEnded : undefined}
             onTimeUpdate={handleTimeUpdate}
             onLoadedData={() => {
-              if (isPrimaryTVRef.current) {
-                publishPrimaryPlayhead();
-                return;
+              if (isPrimaryTVRef.current) return;
+              if (!followerSyncedRef.current) {
+                videoRef.current?.pause();
               }
-              if (followerSyncedRef.current) return;
-              videoRef.current?.pause();
-              const pending = pendingPlayheadRef.current;
-              if (pending) applyFollowerPlayhead(pending);
-              else if (room?.id) {
+              if (anchorRef.current) {
+                conformToAnchor();
+              } else if (room?.id) {
                 fetchLastPlayhead(room.id).then((p) => {
-                  if (isPrimaryTVRef.current || !p?.entryId) return;
-                  applyFollowerPlayhead({
-                    entryId: p.entryId,
-                    t: p.t,
-                    paused: p.paused,
-                    wallMs: p.wallMs,
-                    seed: p.seed,
-                  });
+                  if (isPrimaryTVRef.current || !p) return;
+                  applyAnchor(p);
                 });
               }
             }}
             onPlay={() => {
-              if (!isPrimaryTVRef.current && !followerSyncedRef.current && videoRef.current) {
+              if (isPrimaryTVRef.current) {
+                handlePrimaryPlayStateChange(true);
+                return;
+              }
+              if (!followerSyncedRef.current && videoRef.current) {
                 videoRef.current.pause();
+              }
+            }}
+            onPause={() => {
+              if (isPrimaryTVRef.current) {
+                handlePrimaryPlayStateChange(false);
               }
             }}
             style={{

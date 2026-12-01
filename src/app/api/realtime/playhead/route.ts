@@ -9,12 +9,12 @@ import { supabaseAdmin } from '@/server/lib/supabase';
 
 export const dynamic = 'force-dynamic';
 
-type PlayheadPayload = {
+type AnchorPayload = {
   entryId?: string;
-  t: number;
-  paused: boolean;
-  wallMs: number;
-  seed?: boolean;
+  t: number;              // song seconds at the anchor point
+  anchorServerMs: number; // SERVER clock ms at which position was/will be `t`
+  paused: boolean;        // true → position frozen at t
+  seed?: boolean;         // written by advance route before primary actually starts
 };
 
 let columnEnsured = false;
@@ -22,8 +22,8 @@ let columnEnsured = false;
 const lastDbPersistAt = new Map<string, number>();
 const lastDbEntryId = new Map<string, string | undefined>();
 const DB_PERSIST_MIN_MS = 5000;
-/** Sparse primary posts (~15s) — keep memory packet usable between broadcasts */
-const MEMORY_FRESH_MS = 20000;
+/** Heartbeat is 30s — keep memory packet usable between heartbeats without DB SELECT */
+const MEMORY_FRESH_MS = 45000;
 
 /** Idempotent: secondaries stuck on Syncing if this column was never migrated. */
 async function ensureTvPlayheadColumn() {
@@ -38,7 +38,7 @@ async function ensureTvPlayheadColumn() {
   }
 }
 
-async function persistPlayhead(roomId: string, payload: PlayheadPayload) {
+async function persistPlayhead(roomId: string, payload: AnchorPayload) {
   await ensureTvPlayheadColumn();
   try {
     if (useLocalPg) {
@@ -58,7 +58,7 @@ async function persistPlayhead(roomId: string, payload: PlayheadPayload) {
   }
 }
 
-function schedulePersist(roomId: string, payload: PlayheadPayload) {
+function schedulePersist(roomId: string, payload: AnchorPayload) {
   const now = Date.now();
   const lastAt = lastDbPersistAt.get(roomId) ?? 0;
   const entryChanged = lastDbEntryId.get(roomId) !== payload.entryId;
@@ -83,11 +83,11 @@ async function clearPlayheadDb(roomId: string) {
   }
 }
 
-async function loadPlayheadFromDb(roomId: string): Promise<PlayheadPayload | null> {
+async function loadPlayheadFromDb(roomId: string): Promise<AnchorPayload | null> {
   await ensureTvPlayheadColumn();
   try {
     if (useLocalPg) {
-      const { rows } = await query<{ tv_playhead: PlayheadPayload | null }>(
+      const { rows } = await query<{ tv_playhead: AnchorPayload | null }>(
         `SELECT tv_playhead FROM kara_rooms WHERE id = $1::uuid`,
         [roomId]
       );
@@ -104,7 +104,7 @@ async function loadPlayheadFromDb(roomId: string): Promise<PlayheadPayload | nul
       console.warn('[playhead] load failed', error.message);
       return null;
     }
-    const p = data?.tv_playhead as PlayheadPayload | null;
+    const p = data?.tv_playhead as AnchorPayload | null;
     if (!p || typeof p.t !== 'number') return null;
     return p;
   } catch (err) {
@@ -115,7 +115,9 @@ async function loadPlayheadFromDb(roomId: string): Promise<PlayheadPayload | nul
 
 /**
  * GET /api/realtime/playhead?roomId=...
- * Prefer fresh in-memory packet (SSE worker); DB only when memory is missing/stale.
+ * Prefer fresh in-memory anchor (SSE worker); DB only when memory is missing/old.
+ * Returns the stored anchor verbatim — anchors do not go stale; receivers compute
+ * position from the shared server clock.
  */
 export async function GET(request: NextRequest) {
   const roomId = request.nextUrl.searchParams.get('roomId');
@@ -123,10 +125,10 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'roomId required' }, { status: 400 });
   }
 
-  let payload = getLastPlayhead(roomId) as PlayheadPayload | null;
+  let payload = getLastPlayhead(roomId) as AnchorPayload | null;
   const memAge =
-    payload && typeof payload.wallMs === 'number'
-      ? Date.now() - payload.wallMs
+    payload && typeof payload.anchorServerMs === 'number'
+      ? Date.now() - payload.anchorServerMs
       : Number.POSITIVE_INFINITY;
 
   // Avoid SELECT on every secondary poll when this worker already has a fresh packet
@@ -135,9 +137,9 @@ export async function GET(request: NextRequest) {
     if (fromDb) {
       if (
         !payload ||
-        (typeof fromDb.wallMs === 'number' &&
-          typeof payload.wallMs === 'number' &&
-          fromDb.wallMs > payload.wallMs)
+        (typeof fromDb.anchorServerMs === 'number' &&
+          typeof payload.anchorServerMs === 'number' &&
+          fromDb.anchorServerMs > payload.anchorServerMs)
       ) {
         payload = fromDb;
         publishPlayhead(roomId, payload as unknown as Record<string, unknown>);
@@ -145,26 +147,7 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  // Extrapolate when primary's browser throttles POSTs (common on Smart TVs)
-  let out = payload;
-  if (out && !out.paused && typeof out.wallMs === 'number' && typeof out.t === 'number') {
-    const ageMs = Date.now() - out.wallMs;
-    // Ancient frozen seed/packet — do not hand secondary a lying t:0
-    if (ageMs >= 180_000) {
-      return NextResponse.json({ ok: true, playhead: null });
-    }
-    if (ageMs > 250) {
-      out = {
-        ...out,
-        t: Math.max(0, out.t + ageMs / 1000),
-        wallMs: Date.now(),
-        // Extrapolated seed is still not a live primary lock
-        seed: out.seed === true ? true : undefined,
-      };
-    }
-  }
-
-  return NextResponse.json({ ok: true, playhead: out });
+  return NextResponse.json({ ok: true, playhead: payload });
 }
 
 /**
@@ -182,11 +165,22 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const payload: PlayheadPayload = {
+    // Server stamps the anchor clock. Scheduled resume may provide a near-future
+    // anchorServerMs; clamp it to [now−1000, now+5000].
+    const now = Date.now();
+    const resumeAtServerMs =
+      typeof body.resumeAtServerMs === 'number' ? body.resumeAtServerMs : null;
+    const anchorServerMs =
+      resumeAtServerMs != null
+        ? Math.min(Math.max(resumeAtServerMs, now - 1000), now + 5000)
+        : now;
+
+    const payload: AnchorPayload = {
       entryId: body.entryId || body.entry_id,
       t: body.t,
       paused: Boolean(body.paused),
-      wallMs: typeof body.wallMs === 'number' ? body.wallMs : Date.now(),
+      anchorServerMs,
+      seed: body.seed === true ? true : undefined,
     };
 
     publishPlayhead(String(roomId), payload as unknown as Record<string, unknown>);

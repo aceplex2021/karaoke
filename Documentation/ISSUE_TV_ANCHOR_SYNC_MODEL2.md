@@ -1,7 +1,7 @@
 # Issue: Model 2 — Anchor-based multi-TV sync (shared server clock)
 
 **Date:** 2026-12-01
-**Status:** Spec approved — implementing
+**Status:** Implemented — ready for device test
 **Rollback:** tag `checkpoint-before-anchor-sync-model2`
 
 ## 1. Current Behavior (chase model)
@@ -103,6 +103,7 @@ LOCK_OK_MIN_SEC       = 0.02    // lock success: behind by 20…100ms
 LOCK_OK_MAX_SEC       = 0.10
 MAX_LOCK_SEEKS        = 3
 LOCK_SEEK_SPACING_MS  = 1200
+FREERUN_SEEK_COOLDOWN_MS = 3500 // let YT settle after a free-run seek
 SEEK_COMP_INIT_SEC    = 0.35    // initial YouTube seek-latency estimate
 SEEK_COMP_MIN_SEC     = 0.0
 SEEK_COMP_MAX_SEC     = 1.5

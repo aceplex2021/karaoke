@@ -1,15 +1,19 @@
 /**
  * Browser helper: SSE room + playhead stream (Phase B local realtime).
+ * Playhead payloads are server-clock anchors (Model 2):
+ *   position = anchor.t + (serverNow − anchor.anchorServerMs) / 1000 (playing)
  */
+export type AnchorPayload = {
+  entryId?: string;
+  t: number;              // song seconds at the anchor point
+  anchorServerMs: number; // SERVER clock ms at which position was/will be `t`
+  paused: boolean;        // true → position frozen at t
+  seed?: boolean;         // written by advance route before primary actually starts
+};
+
 export type RealtimeHandlers = {
   onRoom?: (payload: { roomId: string; event: string; at: number }) => void;
-  onPlayhead?: (payload: {
-    entryId?: string;
-    t: number;
-    paused: boolean;
-    wallMs: number;
-    seed?: boolean;
-  }) => void;
+  onPlayhead?: (payload: AnchorPayload) => void;
   onError?: (err: Event) => void;
   onReady?: () => void;
 };
@@ -49,7 +53,7 @@ let playheadQueued: {
   entryId: string;
   t: number;
   paused: boolean;
-  wallMs?: number;
+  resumeAtServerMs?: number;
 } | null = null;
 
 const PLAYHEAD_POST_TIMEOUT_MS = 2500;
@@ -68,12 +72,54 @@ async function fetchWithTimeout(
   }
 }
 
+/** Client ↔ server clock offset (ms). 0 until first syncServerClock(). */
+let serverClockOffsetMs = 0;
+
+/**
+ * Ping /api/realtime/clock 4 times; for each: t0=Date.now(), fetch, t1=Date.now();
+ * sample offset = serverMs − (t0+t1)/2 ; keep the sample with the smallest RTT.
+ * Call on TV page mount; refresh every 5 min.
+ */
+export async function syncServerClock(): Promise<void> {
+  let bestRtt = Number.POSITIVE_INFINITY;
+  let bestOffset: number | null = null;
+  for (let i = 0; i < 4; i++) {
+    try {
+      const t0 = Date.now();
+      const res = await fetchWithTimeout(
+        '/api/realtime/clock',
+        { cache: 'no-store' },
+        PLAYHEAD_POST_TIMEOUT_MS
+      );
+      const t1 = Date.now();
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (typeof data?.serverMs !== 'number') continue;
+      const rtt = t1 - t0;
+      if (rtt < bestRtt) {
+        bestRtt = rtt;
+        bestOffset = data.serverMs - (t0 + t1) / 2;
+      }
+    } catch {
+      /* ignore — keep previous offset */
+    }
+  }
+  if (bestOffset != null) {
+    serverClockOffsetMs = bestOffset;
+  }
+}
+
+/** Current server time estimate (Date.now() + best offset; 0 offset until first sync). */
+export function serverNow(): number {
+  return Date.now() + serverClockOffsetMs;
+}
+
 export async function postPlayhead(payload: {
   roomId: string;
   entryId: string;
   t: number;
   paused: boolean;
-  wallMs?: number;
+  resumeAtServerMs?: number;
 }) {
   if (playheadInFlight) {
     playheadQueued = payload;
@@ -109,13 +155,9 @@ export async function postPlayhead(payload: {
 }
 
 /** Secondary delivery backup when SSE playhead events are dropped. */
-export async function fetchLastPlayhead(roomId: string): Promise<{
-  entryId?: string;
-  t: number;
-  paused: boolean;
-  wallMs: number;
-  seed?: boolean;
-} | null> {
+export async function fetchLastPlayhead(
+  roomId: string
+): Promise<AnchorPayload | null> {
   try {
     const res = await fetchWithTimeout(
       `/api/realtime/playhead?roomId=${encodeURIComponent(roomId)}`,
@@ -130,7 +172,8 @@ export async function fetchLastPlayhead(roomId: string): Promise<{
       entryId: p.entryId,
       t: p.t,
       paused: Boolean(p.paused),
-      wallMs: typeof p.wallMs === 'number' ? p.wallMs : Date.now(),
+      anchorServerMs:
+        typeof p.anchorServerMs === 'number' ? p.anchorServerMs : Date.now(),
       seed: p.seed === true ? true : undefined,
     };
   } catch {

@@ -12,7 +12,7 @@ async function writeRoomPlayhead(
     entryId: string;
     t: number;
     paused: boolean;
-    wallMs: number;
+    anchorServerMs: number;
     seed?: boolean;
   } | null
 ) {
@@ -54,7 +54,7 @@ async function seedPlayheadForCurrentEntry(roomId: string) {
     entryId,
     t: 0,
     paused: false,
-    wallMs: Date.now(),
+    anchorServerMs: Date.now(),
     seed: true,
   });
 }
@@ -229,7 +229,8 @@ async function inlineAdvance(roomId: string, currentEntryId: string | null) {
     entryId: next.id,
     t: 0,
     paused: false,
-    wallMs: Date.now(),
+    anchorServerMs: Date.now(),
+    seed: true,
   });
 
   console.log('[advance] Inline advanced to', next.id);
