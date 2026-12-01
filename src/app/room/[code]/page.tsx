@@ -563,6 +563,8 @@ export default function RoomPage() {
   const [activeTab, setActiveTab] = useState<'search' | 'queue' | 'history' | 'favorites' | 'approval'>('search');
   const [showNameInput, setShowNameInput] = useState(false);
   const [isHost, setIsHost] = useState(false);
+  // Live host check — both IDs required so undefined === undefined never grants host
+  const isRoomHost = !!(room?.host_id && user?.id && room.host_id === user.id);
   const [showConfirmRemove, setShowConfirmRemove] = useState(false);
   const [pendingRemove, setPendingRemove] = useState<{ id: string; title: string } | null>(null);
   const [history, setHistory] = useState<any[]>([]);
@@ -817,8 +819,8 @@ export default function RoomPage() {
       setRoom(roomData);
       setUser(userData);
       
-      // Check if user is host
-      const isUserHost = roomData.host_id === userData.id;
+      // Check if user is host (require both IDs — never treat missing ids as host)
+      const isUserHost = !!(roomData.host_id && userData.id && roomData.host_id === userData.id);
       setIsHost(isUserHost);
       console.log('[Room] User is host:', isUserHost);
       
@@ -1774,9 +1776,18 @@ export default function RoomPage() {
     }
   }, [user, room, showError]);
 
+  // Keep isHost in sync whenever room/user identity changes (not only at join)
+  useEffect(() => {
+    if (!room || !user) {
+      setIsHost(false);
+      return;
+    }
+    setIsHost(!!(room.host_id && user.id && room.host_id === user.id));
+  }, [room?.host_id, user?.id]);
+
   // v5.0 / Phase B: Set primary TV via API (works on local PG)
   const handleSetPrimaryTV = useCallback(async (tvId: string) => {
-    if (!room || !user || !isHost) {
+    if (!room || !user || !(room.host_id && user.id && room.host_id === user.id)) {
       showError('Only host can change primary TV');
       return;
     }
@@ -1805,7 +1816,7 @@ export default function RoomPage() {
     } finally {
       setSettingPrimaryTv(false);
     }
-  }, [room, user, isHost, success, showError, refreshRoomState]);
+  }, [room, user, success, showError, refreshRoomState]);
 
   // Remove local queue math - backend is single source of truth
   // Calculate user queue count from backend state (no position calculations)
@@ -1915,8 +1926,8 @@ export default function RoomPage() {
           </button>
         </div>
         
-        {/* v5.0: Host-only TV Display Control */}
-        {isHost && (
+        {/* v5.0: Host-only TV Display Control (room page only — singers never see this) */}
+        {isRoomHost && (
           <div style={{ 
             marginTop: '1rem', 
             padding: '0.75rem', 
