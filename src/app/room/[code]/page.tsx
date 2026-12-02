@@ -2433,9 +2433,9 @@ export default function RoomPage() {
                   background: '#f0f8ff',
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start', gap: '1rem' }}>
-                  <div style={{ flex: 1 }}>
-                    <div style={{ fontWeight: 'bold', marginBottom: '0.25rem' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', minWidth: 0 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 'bold', marginBottom: '0.25rem', overflowWrap: 'anywhere' }}>
                       {currentSong.title}
                     </div>
                     {currentSong.artist && (
@@ -2448,10 +2448,11 @@ export default function RoomPage() {
                     </div>
                   </div>
                   
-                  {/* Host-only: skip + remote pause/resume */}
+                  {/* Host-only: full-width under the title so phones don't clip the side column */}
                   {isRoomHost && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', flexShrink: 0 }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', width: '100%' }}>
                       <button
+                        type="button"
                         onClick={async () => {
                           if (!room) return;
                           try {
@@ -2463,29 +2464,22 @@ export default function RoomPage() {
                           }
                         }}
                         style={{
-                          padding: '0.5rem 1rem',
+                          width: '100%',
+                          padding: '0.65rem 1rem',
                           background: '#dc3545',
                           color: 'white',
                           border: 'none',
                           borderRadius: '8px',
                           cursor: 'pointer',
-                          fontSize: '0.9rem',
+                          fontSize: '1rem',
                           fontWeight: 'bold',
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'center',
                           gap: '0.5rem',
-                          whiteSpace: 'nowrap',
-                          minHeight: '44px',
-                          transition: 'all 0.2s',
-                        }}
-                        onMouseEnter={(e) => {
-                          e.currentTarget.style.background = '#c82333';
-                          e.currentTarget.style.transform = 'scale(1.05)';
-                        }}
-                        onMouseLeave={(e) => {
-                          e.currentTarget.style.background = '#dc3545';
-                          e.currentTarget.style.transform = 'scale(1)';
+                          minHeight: '48px',
+                          touchAction: 'manipulation',
+                          WebkitTapHighlightColor: 'transparent',
                         }}
                         title="Skip to next song"
                       >
@@ -2493,13 +2487,18 @@ export default function RoomPage() {
                         <span>Skip Current</span>
                       </button>
                       <button
+                        type="button"
                         disabled={playbackControlBusy}
                         onClick={async () => {
-                          if (!room || !user) return;
+                          const userId = user?.id || (typeof window !== 'undefined' ? localStorage.getItem('user_id') : null);
+                          if (!room || !userId) {
+                            showError('Host session not ready — refresh and try again');
+                            return;
+                          }
                           const action = isPlaybackPaused ? 'resume' : 'pause';
                           setPlaybackControlBusy(true);
                           try {
-                            await api.setPlayback(room.id, user.id, action);
+                            await api.setPlayback(room.id, userId, action);
                             setIsPlaybackPaused(action === 'pause');
                             success(action === 'pause' ? 'Paused on all displays' : 'Resuming on all displays');
                           } catch (err: any) {
@@ -2510,22 +2509,23 @@ export default function RoomPage() {
                           }
                         }}
                         style={{
-                          padding: '0.5rem 1rem',
+                          width: '100%',
+                          padding: '0.65rem 1rem',
                           background: isPlaybackPaused ? '#28a745' : '#6c757d',
                           color: 'white',
                           border: 'none',
                           borderRadius: '8px',
                           cursor: playbackControlBusy ? 'not-allowed' : 'pointer',
-                          fontSize: '0.9rem',
+                          fontSize: '1rem',
                           fontWeight: 'bold',
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'center',
                           gap: '0.5rem',
-                          whiteSpace: 'nowrap',
-                          minHeight: '44px',
+                          minHeight: '48px',
                           opacity: playbackControlBusy ? 0.7 : 1,
-                          transition: 'all 0.2s',
+                          touchAction: 'manipulation',
+                          WebkitTapHighlightColor: 'transparent',
                         }}
                         title={isPlaybackPaused ? 'Resume on all displays' : 'Pause on all displays'}
                       >
