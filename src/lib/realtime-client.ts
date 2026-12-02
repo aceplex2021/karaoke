@@ -9,6 +9,8 @@ export type AnchorPayload = {
   anchorServerMs: number; // SERVER clock ms at which position was/will be `t`
   paused: boolean;        // true → position frozen at t
   seed?: boolean;         // written by advance route before primary actually starts
+  /** Host phone remote pause/resume — primary TV must apply these (normally ignores playhead). */
+  hostControl?: boolean;
 };
 
 export type RealtimeHandlers = {
@@ -175,6 +177,7 @@ export async function fetchLastPlayhead(
       anchorServerMs:
         typeof p.anchorServerMs === 'number' ? p.anchorServerMs : Date.now(),
       seed: p.seed === true ? true : undefined,
+      hostControl: p.hostControl === true ? true : undefined,
     };
   } catch {
     return null;

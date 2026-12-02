@@ -581,6 +581,8 @@ export default function RoomPage() {
   const [primaryTvId, setPrimaryTvId] = useState<string | null>(null); // v5.0: Current primary TV ID
   const [connectedTvIds, setConnectedTvIds] = useState<string[]>([]); // v5.0: List of connected TV IDs
   const [settingPrimaryTv, setSettingPrimaryTv] = useState(false); // v5.0: Loading state
+  const [isPlaybackPaused, setIsPlaybackPaused] = useState(false); // host remote pause/resume
+  const [playbackControlBusy, setPlaybackControlBusy] = useState(false);
   
   // Foreground Playback - Music Queue
   // Type for music queue items (matches favorites API response structure)
@@ -673,6 +675,12 @@ export default function RoomPage() {
           setUpNext(state.upNext);
           setCurrentSong(state.currentSong);
           setPrimaryTvId(state.room.primary_tv_id || null);
+          const playhead = (state.room as any).tv_playhead;
+          if (playhead && typeof playhead === 'object') {
+            setIsPlaybackPaused(Boolean(playhead.paused));
+          } else if (!state.currentSong) {
+            setIsPlaybackPaused(false);
+          }
           const connectedTvs = (state.room as any).connected_tv_ids;
           if (Array.isArray(connectedTvs)) {
             setConnectedTvIds(connectedTvs);
@@ -2440,49 +2448,91 @@ export default function RoomPage() {
                     </div>
                   </div>
                   
-                  {/* v4.6.0: Host can skip current song */}
-                  {isHost && (
-                    <button
-                      onClick={async () => {
-                        if (!room) return;
-                        try {
-                          await api.advancePlayback(room.id, { userId: user?.id });
-                          success('Skipped to next song');
-                        } catch (err: any) {
-                          console.error('[room] Failed to skip:', err);
-                          showError('Failed to skip song');
-                        }
-                      }}
-                      style={{
-                        padding: '0.5rem 1rem',
-                        background: '#dc3545',
-                        color: 'white',
-                        border: 'none',
-                        borderRadius: '8px',
-                        cursor: 'pointer',
-                        fontSize: '0.9rem',
-                        fontWeight: 'bold',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '0.5rem',
-                        whiteSpace: 'nowrap',
-                        flexShrink: 0,
-                        minHeight: '44px',
-                        transition: 'all 0.2s',
-                      }}
-                      onMouseEnter={(e) => {
-                        e.currentTarget.style.background = '#c82333';
-                        e.currentTarget.style.transform = 'scale(1.05)';
-                      }}
-                      onMouseLeave={(e) => {
-                        e.currentTarget.style.background = '#dc3545';
-                        e.currentTarget.style.transform = 'scale(1)';
-                      }}
-                      title="Skip to next song"
-                    >
-                      <span style={{ fontSize: '1.2rem' }}>⏭️</span>
-                      <span>Skip Current</span>
-                    </button>
+                  {/* Host-only: skip + remote pause/resume */}
+                  {isRoomHost && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', flexShrink: 0 }}>
+                      <button
+                        onClick={async () => {
+                          if (!room) return;
+                          try {
+                            await api.advancePlayback(room.id, { userId: user?.id });
+                            success('Skipped to next song');
+                          } catch (err: any) {
+                            console.error('[room] Failed to skip:', err);
+                            showError('Failed to skip song');
+                          }
+                        }}
+                        style={{
+                          padding: '0.5rem 1rem',
+                          background: '#dc3545',
+                          color: 'white',
+                          border: 'none',
+                          borderRadius: '8px',
+                          cursor: 'pointer',
+                          fontSize: '0.9rem',
+                          fontWeight: 'bold',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '0.5rem',
+                          whiteSpace: 'nowrap',
+                          minHeight: '44px',
+                          transition: 'all 0.2s',
+                        }}
+                        onMouseEnter={(e) => {
+                          e.currentTarget.style.background = '#c82333';
+                          e.currentTarget.style.transform = 'scale(1.05)';
+                        }}
+                        onMouseLeave={(e) => {
+                          e.currentTarget.style.background = '#dc3545';
+                          e.currentTarget.style.transform = 'scale(1)';
+                        }}
+                        title="Skip to next song"
+                      >
+                        <span style={{ fontSize: '1.2rem' }}>⏭️</span>
+                        <span>Skip Current</span>
+                      </button>
+                      <button
+                        disabled={playbackControlBusy}
+                        onClick={async () => {
+                          if (!room || !user) return;
+                          const action = isPlaybackPaused ? 'resume' : 'pause';
+                          setPlaybackControlBusy(true);
+                          try {
+                            await api.setPlayback(room.id, user.id, action);
+                            setIsPlaybackPaused(action === 'pause');
+                            success(action === 'pause' ? 'Paused on all displays' : 'Resuming on all displays');
+                          } catch (err: any) {
+                            console.error('[room] Failed to', action, err);
+                            showError(err.message || `Failed to ${action}`);
+                          } finally {
+                            setPlaybackControlBusy(false);
+                          }
+                        }}
+                        style={{
+                          padding: '0.5rem 1rem',
+                          background: isPlaybackPaused ? '#28a745' : '#6c757d',
+                          color: 'white',
+                          border: 'none',
+                          borderRadius: '8px',
+                          cursor: playbackControlBusy ? 'not-allowed' : 'pointer',
+                          fontSize: '0.9rem',
+                          fontWeight: 'bold',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '0.5rem',
+                          whiteSpace: 'nowrap',
+                          minHeight: '44px',
+                          opacity: playbackControlBusy ? 0.7 : 1,
+                          transition: 'all 0.2s',
+                        }}
+                        title={isPlaybackPaused ? 'Resume on all displays' : 'Pause on all displays'}
+                      >
+                        <span style={{ fontSize: '1.2rem' }}>{isPlaybackPaused ? '▶️' : '⏸️'}</span>
+                        <span>{isPlaybackPaused ? 'Resume' : 'Pause'}</span>
+                      </button>
+                    </div>
                   )}
                 </div>
               </div>

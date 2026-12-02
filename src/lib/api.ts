@@ -287,6 +287,25 @@ export const api = {
     return res.json();
   },
 
+  /** Host-only remote pause/resume for TVs (Model 2 hostControl anchor). */
+  async setPlayback(
+    roomId: string,
+    userId: string,
+    action: 'pause' | 'resume'
+  ): Promise<{ success: boolean; action: string }> {
+    const res = await fetch(`${API_BASE}/rooms/${roomId}/playback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ user_id: userId, action }),
+    });
+    if (!res.ok) {
+      const error = await res.json().catch(() => ({ error: 'Unknown error' }));
+      throw new Error(error.error || `Failed to ${action} playback`);
+    }
+    return res.json();
+  },
+
   async markAsCompleted(
     queueItemId: string,
     roomId: string,

@@ -15,6 +15,7 @@ type AnchorPayload = {
   anchorServerMs: number; // SERVER clock ms at which position was/will be `t`
   paused: boolean;        // true → position frozen at t
   seed?: boolean;         // written by advance route before primary actually starts
+  hostControl?: boolean;  // host phone remote — primary must apply
 };
 
 let columnEnsured = false;
@@ -181,6 +182,7 @@ export async function POST(request: NextRequest) {
       paused: Boolean(body.paused),
       anchorServerMs,
       seed: body.seed === true ? true : undefined,
+      hostControl: body.hostControl === true ? true : undefined,
     };
 
     publishPlayhead(String(roomId), payload as unknown as Record<string, unknown>);

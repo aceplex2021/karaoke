@@ -344,6 +344,65 @@ function TVModePageContent() {
     [publishAnchor]
   );
 
+  /**
+   * PRIMARY: apply host-phone remote pause/resume (hostControl playhead).
+   * Secondaries get the same packet via normal applyAnchor; primary normally ignores playhead.
+   */
+  const applyHostRemoteControl = useCallback(
+    (payload: AnchorPayload) => {
+      if (!isPrimaryTVRef.current) return;
+      if (!payload.entryId || !Number.isFinite(payload.t) || payload.t < 0) return;
+      const entryId = currentSongRef.current?.id;
+      if (!entryId || payload.entryId !== entryId) return;
+
+      const yt = youtubePlayerRef.current;
+      const video = videoRef.current;
+
+      lastPostedAnchorRef.current = {
+        entryId: payload.entryId,
+        t: payload.t,
+        paused: payload.paused,
+        anchorServerMs: payload.anchorServerMs,
+        hostControl: true,
+      };
+
+      if (payload.paused) {
+        if (resumeTimerRef.current) {
+          clearTimeout(resumeTimerRef.current);
+          resumeTimerRef.current = null;
+        }
+        scheduledResumeAtRef.current = null;
+        if (yt) yt.pause();
+        else if (video && !video.paused) video.pause();
+        setIsPlaying(false);
+        setCurrentTime(payload.t);
+        console.log('[tv] Host remote pause at', payload.t.toFixed(2), 's');
+        return;
+      }
+
+      // Resume: same scheduled-resume pattern as on-TV unpause
+      const resumeAtServerMs = payload.anchorServerMs;
+      scheduledResumeAtRef.current = resumeAtServerMs;
+      if (yt) yt.pause();
+      else if (video && !video.paused) video.pause();
+      setIsPlaying(false);
+      setCurrentTime(payload.t);
+      if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = setTimeout(() => {
+        resumeTimerRef.current = null;
+        if (scheduledResumeAtRef.current !== resumeAtServerMs) return;
+        scheduledResumeAtRef.current = null;
+        const yt2 = youtubePlayerRef.current;
+        if (yt2) yt2.play();
+        else videoRef.current?.play().catch(() => {});
+        setIsPlaying(true);
+        console.log('[tv] Host remote resume fired');
+      }, Math.max(0, resumeAtServerMs - serverNow()));
+      console.log('[tv] Host remote resume scheduled in', Math.max(0, resumeAtServerMs - serverNow()), 'ms');
+    },
+    []
+  );
+
   /** PRIMARY: seek (scrub / ±10s) then republish anchor so Model 2 secondaries re-lock. */
   const seekPrimary = useCallback(
     (rawTime: number) => {
@@ -1054,8 +1113,12 @@ function TVModePageContent() {
         }, debounceMs);
       },
       onPlayhead: (payload) => {
-        // Primary ignores playhead; secondaries apply the anchor verbatim
-        if (isPrimaryTVRef.current || !payload.entryId) return;
+        if (!payload.entryId) return;
+        // Primary normally ignores playhead; host-phone remote is the exception
+        if (isPrimaryTVRef.current) {
+          if (payload.hostControl) applyHostRemoteControl(payload);
+          return;
+        }
         applyAnchor(payload);
       },
       onError: () => {
@@ -1078,7 +1141,7 @@ function TVModePageContent() {
       }
       unsub();
     };
-  }, [refreshState, applyAnchor, startPolling]);
+  }, [refreshState, applyAnchor, applyHostRemoteControl, startPolling]);
 
   const loadRoom = async (roomId: string) => {
     try {
