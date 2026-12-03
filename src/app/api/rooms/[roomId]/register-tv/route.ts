@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/server/lib/supabase';
 import { notifyRoom } from '@/server/lib/db';
+import { ensureKaraTvsTable } from '@/server/lib/kara-tvs';
 
 export const dynamic = 'force-dynamic';
 
@@ -18,7 +19,7 @@ export async function POST(
   try {
     const roomId = params.roomId;
     const body = await request.json();
-    const { tv_id } = body;
+    const { tv_id, profile, platform, engine_major, override } = body;
 
     if (!tv_id) {
       return NextResponse.json({ error: 'Missing tv_id' }, { status: 400 });
@@ -112,11 +113,59 @@ export async function POST(
       console.log('[API] Quiet TV re-register (no notify):', tv_id);
     }
 
+    // Optional profile bookkeeping — older clients send only { tv_id }
+    let storedProfile: string | null = null;
+    const validProfile = profile === 'full' || profile === 'stable' ? profile : null;
+    if (validProfile) {
+      try {
+        await ensureKaraTvsTable();
+        const incomingOverride = Boolean(override);
+        const engineMajor =
+          typeof engine_major === 'number' && Number.isFinite(engine_major)
+            ? Math.trunc(engine_major)
+            : engine_major == null || engine_major === ''
+              ? null
+              : Number.isFinite(Number(engine_major))
+                ? Math.trunc(Number(engine_major))
+                : null;
+        const platformVal = typeof platform === 'string' && platform ? platform : null;
+
+        const { data: existing } = await supabaseAdmin
+          .from('kara_tvs')
+          .select('tv_id, profile, override')
+          .eq('tv_id', tv_id)
+          .maybeSingle();
+
+        const keepExistingProfile = Boolean(existing?.override) && !incomingOverride;
+        storedProfile = keepExistingProfile && existing ? existing.profile : validProfile;
+
+        const { error: upsertError } = await supabaseAdmin.from('kara_tvs').upsert(
+          {
+            tv_id,
+            profile: storedProfile,
+            platform: platformVal,
+            engine_major: engineMajor,
+            override: keepExistingProfile ? true : incomingOverride,
+            last_seen: new Date().toISOString(),
+          },
+          { onConflict: 'tv_id' }
+        );
+        if (upsertError) {
+          console.warn('[API] kara_tvs upsert failed:', upsertError.message);
+          storedProfile = null;
+        }
+      } catch (err: any) {
+        console.warn('[API] kara_tvs bookkeeping skipped:', err?.message || err);
+        storedProfile = null;
+      }
+    }
+
     return NextResponse.json({
       success: true,
       is_primary: isPrimary,
       tv_id,
       notified: shouldNotify,
+      profile: storedProfile,
     });
   } catch (error: any) {
     console.error('[API] Error in register-tv:', error);

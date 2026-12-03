@@ -5,7 +5,7 @@ import { useSearchParams } from 'next/navigation';
 import { v4 as uuidv4 } from 'uuid';
 import { api } from '@/lib/api';
 import type { ReorderQueueRequest } from '@/shared/types';
-import { getQRCodeUrl } from '@/lib/utils';
+import { getQRCodeUrl, getTvProfile, isStableTvProfile } from '@/lib/utils';
 import QRCode from '@/components/QRCode';
 import type { Room, QueueItem } from '@/shared/types';
 import { YouTubePlayer, type YouTubePlayerHandle } from '@/components/YouTubePlayer';
@@ -19,11 +19,10 @@ import {
   serverNow,
   type AnchorPayload,
 } from '@/lib/realtime-client';
-import { isConstrainedTvBrowser } from '@/lib/utils';
 
 // Verbose logging is a real cost on old Smart TV browsers — no-op there, keep warn/error.
 const tvLog: typeof console.log = (...args) => {
-  if (typeof window !== 'undefined' && isConstrainedTvBrowser()) return;
+  if (typeof window !== 'undefined' && isStableTvProfile()) return;
   console.log(...args);
 };
 
@@ -71,12 +70,19 @@ function TVModePageContent() {
   const [useRealtime, setUseRealtime] = useState(true); // v4.4: Use Realtime (fallback to polling if false)
   /** Secondary: false until first fresh playhead applied — prefer black over mismatch */
   const [followerSynced, setFollowerSynced] = useState(false);
-  /** Constrained Smart TV browser (Tizen/webOS/etc.) — lite rendering. False on server + first paint to avoid hydration mismatch. */
-  const [constrainedTv, setConstrainedTv] = useState(false);
+  /** full = modern experience; stable = old Smart TV. 'full' on server + first paint to avoid hydration mismatch. */
+  const [tvProfile, setTvProfile] = useState<'full' | 'stable'>('full');
+  const tvProfileRef = useRef<'full' | 'stable'>('full');
 
   useEffect(() => {
-    setConstrainedTv(isConstrainedTvBrowser());
+    const info = getTvProfile();
+    tvProfileRef.current = info.profile;
+    setTvProfile(info.profile);
   }, []);
+
+  useEffect(() => {
+    tvProfileRef.current = tvProfile;
+  }, [tvProfile]);
   
   const videoRef = useRef<HTMLVideoElement>(null);
   const youtubePlayerRef = useRef<YouTubePlayerHandle | null>(null);
@@ -132,18 +138,18 @@ function TVModePageContent() {
   }, [currentSong?.id]);
 
   // Singer intro banner: remount/restart 3 passes when a new song starts.
-  // Constrained TVs render a static pill (no animation → no onAnimationEnd) — hide via timer.
+  // Stable TVs render a static pill (no animation → no onAnimationEnd) — hide via timer.
   useEffect(() => {
     if (currentSong?.id) {
       setShowIntroBanner(true);
-      if (constrainedTv) {
+      if (tvProfile === 'stable') {
         const timer = setTimeout(() => setShowIntroBanner(false), 8000);
         return () => clearTimeout(timer);
       }
     } else {
       setShowIntroBanner(false);
     }
-  }, [currentSong?.id, constrainedTv]);
+  }, [currentSong?.id, tvProfile]);
 
   // Keep HTML5 mute in sync when primary/secondary flips mid-song
   useEffect(() => {
@@ -907,10 +913,10 @@ function TVModePageContent() {
     if (duration > 0) playerDurationRef.current = duration;
   }, [duration]);
 
-  // Stall watchdog (constrained Smart TVs only): if playhead stops advancing while
+  // Stall watchdog (stable TV profile only): if playhead stops advancing while
   // a song should be playing, reload once (max every 2 min). Late-join sync recovers.
   useEffect(() => {
-    if (!constrainedTv) return;
+    if (tvProfile !== 'stable') return;
 
     const STALL_MS = 20_000;
     const CHECK_MS = 5_000;
@@ -955,7 +961,7 @@ function TVModePageContent() {
     }, CHECK_MS);
 
     return () => clearInterval(timer);
-  }, [constrainedTv, isPlaying, needsUserInteraction, currentSong?.id]);
+  }, [tvProfile, isPlaying, needsUserInteraction, currentSong?.id]);
 
   // Up Next banner: last 90s. Wall-clock blended with player time so YT pause/buffer
   // cannot freeze remaining (prod logs: timeRemaining stuck at ~34s while state=PAUSED).
@@ -1168,8 +1174,8 @@ function TVModePageContent() {
         if (soft && isPrimaryTVRef.current) {
           return;
         }
-        // Debounce NOTIFY storms — longer on Smart TVs to avoid main-thread jank
-        const debounceMs = isConstrainedTvBrowser() ? 900 : 500;
+        // Debounce NOTIFY storms — longer on stable TVs to avoid main-thread jank
+        const debounceMs = isStableTvProfile() ? 900 : 500;
         if (sseRefreshTimerRef.current) clearTimeout(sseRefreshTimerRef.current);
         sseRefreshTimerRef.current = setTimeout(() => {
           refreshState(roomId).then(() => {
@@ -1233,10 +1239,17 @@ function TVModePageContent() {
       let isPrimary = false;
       if (currentTvId) {
         try {
+          const tvInfo = getTvProfile();
           const response = await fetch(`/api/rooms/${roomId}/register-tv`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ tv_id: currentTvId }),
+            body: JSON.stringify({
+              tv_id: currentTvId,
+              profile: tvInfo.profile,
+              platform: tvInfo.platform,
+              engine_major: tvInfo.engineMajor,
+              override: tvInfo.override,
+            }),
           });
           
           if (response.ok) {
@@ -1336,7 +1349,8 @@ function TVModePageContent() {
       if (isPrimaryTVRef.current) {
         handlePrimaryTick(currentVideo.currentTime);
       }
-      // Secondaries render no transport bar — skip per-tick re-render (refs above still updated)
+      // Stable (either role): no per-tick UI state. Full secondaries: no transport bar.
+      if (tvProfileRef.current === 'stable') return;
       if (!isPrimaryTVRef.current) return;
       // Always update - this is what fullscreen uses
       setCurrentTime(currentVideo.currentTime);
@@ -1631,8 +1645,9 @@ function TVModePageContent() {
     };
   }, [currentSong?.id, currentSong?.song?.media_url, room, volume, handleEnded, handleTimeUpdate]);
 
-  // Mouse movement to show controls
+  // Mouse movement to show controls — skip on stable (no title overlay path)
   useEffect(() => {
+    if (tvProfile === 'stable') return;
     const handleMouseMove = () => {
       setShowControls(true);
       if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
@@ -1643,7 +1658,7 @@ function TVModePageContent() {
 
     window.addEventListener('mousemove', handleMouseMove);
     return () => window.removeEventListener('mousemove', handleMouseMove);
-  }, []);
+  }, [tvProfile]);
 
   if (loading) {
     return (
@@ -1776,6 +1791,8 @@ function TVModePageContent() {
               if (isPrimaryTVRef.current && Number.isFinite(current)) {
                 handlePrimaryTick(current);
               }
+              // Stable (either role): skip per-tick UI state. Refs + ticks already ran.
+              if (tvProfileRef.current === 'stable') return;
               // Secondaries render no transport bar — skip per-tick re-render (refs above still updated)
               if (!isPrimaryTVRef.current) return;
               // Throttle React state updates — full TV tree re-render every 250ms kills Smart TVs
@@ -2038,9 +2055,9 @@ function TVModePageContent() {
         </div>
       )}
 
-      {/* Up Next banner — flying marquee on modern browsers; static pill on constrained TVs */}
+      {/* Up Next banner — flying marquee on full; static pill on stable */}
       {showUpNextBanner && upNext && (
-        constrainedTv ? (
+        tvProfile === 'stable' ? (
           <div className="kara-tv-static-banner">
             <div className="kara-tv-static-pill kara-tv-static-pill--upnext">
               <span style={{ textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 900 }}>UP NEXT:</span>
@@ -2074,9 +2091,9 @@ function TVModePageContent() {
         )
       )}
 
-      {/* Singer intro — flying 3× on modern browsers; static pill (8s timer) on constrained TVs */}
+      {/* Singer intro — flying 3× on full; static pill (8s timer) on stable */}
       {showIntroBanner && currentSong && (
-        constrainedTv ? (
+        tvProfile === 'stable' ? (
           <div className="kara-tv-static-banner">
             <div className="kara-tv-static-pill kara-tv-static-pill--intro">
               <span style={{ textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 900 }}>NOW PLAYING</span>
@@ -2113,8 +2130,8 @@ function TVModePageContent() {
         )
       )}
 
-      {/* Primary transport bar — always visible while a song is loaded (YouTube + HTML5) */}
-      {isPrimaryTV && currentSong && !needsUserInteraction && (
+      {/* Primary transport bar — full profile only (host remote pause still works on stable) */}
+      {isPrimaryTV && currentSong && !needsUserInteraction && tvProfile !== 'stable' && (
         <div
           style={{
             position: 'absolute',
@@ -2415,7 +2432,7 @@ function TVModePageContent() {
             left: '50%',
             transform: 'translate(-50%, -50%)',
             padding: '2rem 3rem',
-            background: 'rgba(0, 255, 0, 0.3)',
+            background: tvProfile === 'stable' ? 'rgba(0, 160, 0, 0.95)' : 'rgba(0, 255, 0, 0.3)',
             border: '3px solid #00ff00',
             borderRadius: '16px',
             color: 'white',
@@ -2424,14 +2441,16 @@ function TVModePageContent() {
             fontWeight: 'bold',
             zIndex: 1000,
             boxShadow: '0 8px 32px rgba(0, 255, 0, 0.3)',
-            backdropFilter: 'blur(10px)',
+            ...(tvProfile === 'stable' ? {} : { backdropFilter: 'blur(10px)' }),
             transition: 'all 0.3s ease',
           }}
           onMouseEnter={(e) => {
+            if (tvProfile === 'stable') return;
             e.currentTarget.style.background = 'rgba(0, 255, 0, 0.5)';
             e.currentTarget.style.transform = 'translate(-50%, -50%) scale(1.05)';
           }}
           onMouseLeave={(e) => {
+            if (tvProfile === 'stable') return;
             e.currentTarget.style.background = 'rgba(0, 255, 0, 0.3)';
             e.currentTarget.style.transform = 'translate(-50%, -50%) scale(1)';
           }}

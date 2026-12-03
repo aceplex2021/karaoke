@@ -15,11 +15,11 @@
 
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { extractYouTubeId } from '@/lib/youtube';
-import { isAndroid, isConstrainedTvBrowser } from '@/lib/utils';
+import { isAndroid, isStableTvProfile } from '@/lib/utils';
 
 // Verbose logging is a real cost on old Smart TV browsers — no-op there, keep warn/error.
 const ytLog: typeof console.log = (...args) => {
-  if (typeof window !== 'undefined' && isConstrainedTvBrowser()) return;
+  if (typeof window !== 'undefined' && isStableTvProfile()) return;
   console.log(...args);
 };
 
@@ -549,7 +549,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       clearInterval(intervalRef.current);
     }
     // 500ms is enough for UI; 250ms × setState was too heavy on Smart TVs.
-    // Constrained TV browsers (Tizen/webOS/etc.) get 1000ms to cut main-thread work further.
+    // Stable TV profile (old engines) gets 1000ms to cut main-thread work further.
     intervalRef.current = setInterval(() => {
       if (playerRef.current && typeof playerRef.current.getCurrentTime === 'function') {
         const currentTime = playerRef.current.getCurrentTime();
@@ -563,7 +563,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
           cb(currentTime, duration);
         }
       }
-    }, isConstrainedTvBrowser() ? 1000 : 500);
+    }, isStableTvProfile() ? 1000 : 500);
   };
 
   const handleStateChange = (event: any) => {

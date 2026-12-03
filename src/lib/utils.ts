@@ -93,3 +93,94 @@ export function isConstrainedTvBrowser(): boolean {
     ua
   );
 }
+
+export type TvProfileName = 'full' | 'stable';
+export type TvPlatform =
+  | 'webos'
+  | 'tizen'
+  | 'firetv'
+  | 'googletv'
+  | 'sony'
+  | 'unknown-tv'
+  | 'desktop';
+
+export type TvProfileInfo = {
+  profile: TvProfileName;
+  platform: TvPlatform;
+  engineMajor: number | null;
+  override: boolean;
+};
+
+const TV_PROFILE_OVERRIDE_KEY = 'tv_profile_override';
+
+function parseChromeMajor(ua: string): number | null {
+  const m = ua.match(/Chrome\/(\d+)/i);
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+function detectTvPlatform(ua: string, constrained: boolean): TvPlatform {
+  if (/WebOS|Web0S/i.test(ua)) return 'webos';
+  if (/Tizen/i.test(ua)) return 'tizen';
+  if (/AFT[A-Z0-9]|Fire TV/i.test(ua)) return 'firetv';
+  if (/BRAVIA/i.test(ua)) return 'sony';
+  if (/CrKey|GoogleTV|Android TV|SHIELD Android TV/i.test(ua)) return 'googletv';
+  if (constrained) return 'unknown-tv';
+  return 'desktop';
+}
+
+function detectTvProfile(constrained: boolean, engineMajor: number | null): TvProfileName {
+  if (!constrained) return 'full';
+  if (engineMajor != null && engineMajor >= 108) return 'full';
+  return 'stable';
+}
+
+/**
+ * Per-display TV profile: full (modern) vs stable (old Smart TV).
+ * SSR-safe: no window → full. Override: URL ?profile= > localStorage > detection.
+ */
+export function getTvProfile(): TvProfileInfo {
+  if (typeof window === 'undefined') {
+    return { profile: 'full', platform: 'desktop', engineMajor: null, override: false };
+  }
+
+  const ua = navigator.userAgent || '';
+  const constrained = isConstrainedTvBrowser();
+  const engineMajor = parseChromeMajor(ua);
+  const platform = detectTvPlatform(ua, constrained);
+  const detected = detectTvProfile(constrained, engineMajor);
+
+  let urlProfile: TvProfileName | null = null;
+  try {
+    const p = new URLSearchParams(window.location.search).get('profile');
+    if (p === 'stable' || p === 'full') urlProfile = p;
+  } catch {
+    // ignore
+  }
+
+  if (urlProfile) {
+    try {
+      localStorage.setItem(TV_PROFILE_OVERRIDE_KEY, urlProfile);
+    } catch {
+      // ignore
+    }
+    return { profile: urlProfile, platform, engineMajor, override: true };
+  }
+
+  try {
+    const stored = localStorage.getItem(TV_PROFILE_OVERRIDE_KEY);
+    if (stored === 'stable' || stored === 'full') {
+      return { profile: stored, platform, engineMajor, override: true };
+    }
+  } catch {
+    // ignore
+  }
+
+  return { profile: detected, platform, engineMajor, override: false };
+}
+
+/** Module-level helper so TV page, YouTubePlayer, and logs all agree. */
+export function isStableTvProfile(): boolean {
+  return getTvProfile().profile === 'stable';
+}
