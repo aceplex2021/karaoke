@@ -15,7 +15,13 @@
 
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { extractYouTubeId } from '@/lib/youtube';
-import { isAndroid } from '@/lib/utils';
+import { isAndroid, isConstrainedTvBrowser } from '@/lib/utils';
+
+// Verbose logging is a real cost on old Smart TV browsers — no-op there, keep warn/error.
+const ytLog: typeof console.log = (...args) => {
+  if (typeof window !== 'undefined' && isConstrainedTvBrowser()) return;
+  console.log(...args);
+};
 
 // YouTube Player State (from API)
 enum YTPlayerState {
@@ -191,7 +197,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
 
     // Check if API already loaded
     if ((window as any).YT && (window as any).YT.Player) {
-      console.log('[YouTubePlayer] API already loaded');
+      ytLog('[YouTubePlayer] API already loaded');
       initPlayer();
       return () => {
         teardownPlayer();
@@ -199,7 +205,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     }
 
     // Load API script
-    console.log('[YouTubePlayer] Loading YouTube Iframe API');
+    ytLog('[YouTubePlayer] Loading YouTube Iframe API');
     const tag = document.createElement('script');
     tag.src = 'https://www.youtube.com/iframe_api';
     const firstScriptTag = document.getElementsByTagName('script')[0];
@@ -207,7 +213,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
 
     // API ready callback
     (window as any).onYouTubeIframeAPIReady = () => {
-      console.log('[YouTubePlayer] API loaded and ready');
+      ytLog('[YouTubePlayer] API loaded and ready');
       initPlayer();
     };
 
@@ -237,7 +243,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     if (!isReady || !playerRef.current || !videoId) return;
     if (lastLoadedVideoIdRef.current === videoId) return;
     lastLoadedVideoIdRef.current = videoId;
-    console.log('[YouTubePlayer] Loading new video:', videoId);
+    ytLog('[YouTubePlayer] Loading new video:', videoId);
     setError(null);
     try {
       playerRef.current.loadVideoById(videoId);
@@ -267,7 +273,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       
       // Force container to be visible for Android
       if (rect.width === 0 || rect.height === 0) {
-        console.log('[YouTubePlayer] Container not visible yet on Android, forcing visibility...');
+        ytLog('[YouTubePlayer] Container not visible yet on Android, forcing visibility...');
         container.style.display = 'block';
         container.style.visibility = 'visible';
         container.style.opacity = '1';
@@ -294,7 +300,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       }
       
       // Log container state for debugging
-      console.log('[YouTubePlayer] Android container verified:', {
+      ytLog('[YouTubePlayer] Android container verified:', {
         width: rect.width,
         height: rect.height,
         top: rect.top,
@@ -304,7 +310,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       });
     }
 
-    console.log('[YouTubePlayer] Initializing player for video:', videoId);
+    ytLog('[YouTubePlayer] Initializing player for video:', videoId);
 
     // Build player vars
     const playerVars: any = {
@@ -328,13 +334,13 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
       // Try to prevent YouTube from blocking embedding
       playerVars.disablekb = 0; // Enable keyboard controls (might help with detection)
       playerVars.loop = 0; // Don't loop (some videos block looping)
-      console.log('[YouTubePlayer] Android detected - added origin:', origin, 'full URL:', window.location.href);
+      ytLog('[YouTubePlayer] Android detected - added origin:', origin, 'full URL:', window.location.href);
       
       // Also try setting document referrer (though this might not work in PWA)
       try {
         if (document.referrer === '' && window.location.origin) {
           // If no referrer, we can't set it, but log it
-          console.log('[YouTubePlayer] Document referrer:', document.referrer || 'empty (expected for direct navigation)');
+          ytLog('[YouTubePlayer] Document referrer:', document.referrer || 'empty (expected for direct navigation)');
         }
       } catch (e) {
         // Ignore errors accessing document.referrer
@@ -383,7 +389,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
           iframe.setAttribute('data-android-configured', 'true');
           iframe.setAttribute('referrerpolicy', 'no-referrer-when-downgrade');
           iframe.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture');
-          console.log('[YouTubePlayer] Android iframe configured via MutationObserver:', {
+          ytLog('[YouTubePlayer] Android iframe configured via MutationObserver:', {
             found: true,
             src: iframe.src.substring(0, 80) + '...',
             referrerpolicy: iframe.getAttribute('referrerpolicy')
@@ -430,7 +436,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
             iframe.setAttribute('data-android-configured', 'true');
             iframe.setAttribute('referrerpolicy', 'no-referrer-when-downgrade');
             iframe.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture');
-            console.log(`[YouTubePlayer] Android iframe configured via setTimeout (attempt ${attempt}):`, {
+            ytLog(`[YouTubePlayer] Android iframe configured via setTimeout (attempt ${attempt}):`, {
               found: true,
               src: iframe.src.substring(0, 80) + '...',
               referrerpolicy: iframe.getAttribute('referrerpolicy')
@@ -448,7 +454,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
   };
 
   const handleReady = (event: any) => {
-    console.log('[YouTubePlayer] Player ready');
+    ytLog('[YouTubePlayer] Player ready');
     setIsReady(true);
     // Prefer event.target — constructor return is not always usable for getCurrentTime/getDuration
     if (event?.target) {
@@ -470,7 +476,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
           const testIframe = allIframes[i] as HTMLIFrameElement;
           if (testIframe.src && testIframe.src.includes('youtube.com') && testIframe.src.includes(videoId)) {
             iframe = testIframe;
-            console.log('[YouTubePlayer] Found iframe outside container, using it');
+            ytLog('[YouTubePlayer] Found iframe outside container, using it');
             break;
           }
         }
@@ -482,7 +488,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
         iframe.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture');
         iframe.setAttribute('allowfullscreen', 'true');
         
-        console.log('[YouTubePlayer] Android iframe attributes set in handleReady:', {
+        ytLog('[YouTubePlayer] Android iframe attributes set in handleReady:', {
           referrerpolicy: iframe.getAttribute('referrerpolicy'),
           allow: iframe.getAttribute('allow'),
           src: iframe.src.substring(0, 100) + '...' // Log first 100 chars of src
@@ -506,7 +512,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
           if (retryIframe) {
             retryIframe.setAttribute('referrerpolicy', 'no-referrer-when-downgrade');
             retryIframe.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture');
-            console.log('[YouTubePlayer] Android iframe found and configured on retry');
+            ytLog('[YouTubePlayer] Android iframe found and configured on retry');
           } else {
             console.error('[YouTubePlayer] Android iframe still not found after retry');
           }
@@ -517,7 +523,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     // Mute if secondary TV (v4.3) — also mirrored by muted useEffect
     if (mutedRef.current && event.target) {
       event.target.mute();
-      console.log('[YouTubePlayer] Muted (secondary TV)');
+      ytLog('[YouTubePlayer] Muted (secondary TV)');
     }
 
     // Multi-TV: catch up to elapsed wall-clock offset
@@ -525,7 +531,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     if (seekTo > 2 && event.target && typeof event.target.seekTo === 'function') {
       try {
         event.target.seekTo(seekTo, true);
-        console.log('[YouTubePlayer] Seeked to', seekTo, 's for multi-TV sync');
+        ytLog('[YouTubePlayer] Seeked to', seekTo, 's for multi-TV sync');
       } catch (e) {
         console.warn('[YouTubePlayer] seekTo failed', e);
       }
@@ -542,7 +548,8 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     if (intervalRef.current) {
       clearInterval(intervalRef.current);
     }
-    // 500ms is enough for UI; 250ms × setState was too heavy on Smart TVs
+    // 500ms is enough for UI; 250ms × setState was too heavy on Smart TVs.
+    // Constrained TV browsers (Tizen/webOS/etc.) get 1000ms to cut main-thread work further.
     intervalRef.current = setInterval(() => {
       if (playerRef.current && typeof playerRef.current.getCurrentTime === 'function') {
         const currentTime = playerRef.current.getCurrentTime();
@@ -556,12 +563,12 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
           cb(currentTime, duration);
         }
       }
-    }, 500);
+    }, isConstrainedTvBrowser() ? 1000 : 500);
   };
 
   const handleStateChange = (event: any) => {
     const state = event.data;
-    console.log('[YouTubePlayer] State changed:', state);
+    ytLog('[YouTubePlayer] State changed:', state);
 
     if (onStateChange) {
       onStateChange(state);
@@ -569,7 +576,7 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
 
     // Handle ended (primary advances; secondary is a follower and ignores onEnded upstream)
     if (state === YTPlayerState.ENDED) {
-      console.log('[YouTubePlayer] Video ended');
+      ytLog('[YouTubePlayer] Video ended');
       if (onEnded) {
         onEnded();
       }

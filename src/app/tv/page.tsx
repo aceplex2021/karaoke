@@ -21,6 +21,12 @@ import {
 } from '@/lib/realtime-client';
 import { isConstrainedTvBrowser } from '@/lib/utils';
 
+// Verbose logging is a real cost on old Smart TV browsers — no-op there, keep warn/error.
+const tvLog: typeof console.log = (...args) => {
+  if (typeof window !== 'undefined' && isConstrainedTvBrowser()) return;
+  console.log(...args);
+};
+
 /**
  * Format seconds to MM:SS or HH:MM:SS
  */
@@ -65,6 +71,12 @@ function TVModePageContent() {
   const [useRealtime, setUseRealtime] = useState(true); // v4.4: Use Realtime (fallback to polling if false)
   /** Secondary: false until first fresh playhead applied — prefer black over mismatch */
   const [followerSynced, setFollowerSynced] = useState(false);
+  /** Constrained Smart TV browser (Tizen/webOS/etc.) — lite rendering. False on server + first paint to avoid hydration mismatch. */
+  const [constrainedTv, setConstrainedTv] = useState(false);
+
+  useEffect(() => {
+    setConstrainedTv(isConstrainedTvBrowser());
+  }, []);
   
   const videoRef = useRef<HTMLVideoElement>(null);
   const youtubePlayerRef = useRef<YouTubePlayerHandle | null>(null);
@@ -119,14 +131,19 @@ function TVModePageContent() {
     }
   }, [currentSong?.id]);
 
-  // Singer intro banner: remount/restart 3 passes when a new song starts
+  // Singer intro banner: remount/restart 3 passes when a new song starts.
+  // Constrained TVs render a static pill (no animation → no onAnimationEnd) — hide via timer.
   useEffect(() => {
     if (currentSong?.id) {
       setShowIntroBanner(true);
+      if (constrainedTv) {
+        const timer = setTimeout(() => setShowIntroBanner(false), 8000);
+        return () => clearTimeout(timer);
+      }
     } else {
       setShowIntroBanner(false);
     }
-  }, [currentSong?.id]);
+  }, [currentSong?.id, constrainedTv]);
 
   // Keep HTML5 mute in sync when primary/secondary flips mid-song
   useEffect(() => {
@@ -182,7 +199,7 @@ function TVModePageContent() {
       clearTimeout(resumeWakeTimerRef.current);
       resumeWakeTimerRef.current = null;
     }
-    console.log('[tv] Secondary unsynced:', reason);
+    tvLog('[tv] Secondary unsynced:', reason);
     const yt = youtubePlayerRef.current;
     if (yt) yt.pause();
     const video = videoRef.current;
@@ -257,7 +274,7 @@ function TVModePageContent() {
         anchorServerMs: resumeAtServerMs ?? serverNow(),
       };
       lastAnchorPostAtRef.current = Date.now();
-      console.log('[tv] Publish anchor', {
+      tvLog('[tv] Publish anchor', {
         reason,
         t: t.toFixed(2),
         paused,
@@ -376,7 +393,7 @@ function TVModePageContent() {
         else if (video && !video.paused) video.pause();
         setIsPlaying(false);
         setCurrentTime(payload.t);
-        console.log('[tv] Host remote pause at', payload.t.toFixed(2), 's');
+        tvLog('[tv] Host remote pause at', payload.t.toFixed(2), 's');
         return;
       }
 
@@ -396,9 +413,9 @@ function TVModePageContent() {
         if (yt2) yt2.play();
         else videoRef.current?.play().catch(() => {});
         setIsPlaying(true);
-        console.log('[tv] Host remote resume fired');
+        tvLog('[tv] Host remote resume fired');
       }, Math.max(0, resumeAtServerMs - serverNow()));
-      console.log('[tv] Host remote resume scheduled in', Math.max(0, resumeAtServerMs - serverNow()), 'ms');
+      tvLog('[tv] Host remote resume scheduled in', Math.max(0, resumeAtServerMs - serverNow()), 'ms');
     },
     []
   );
@@ -475,7 +492,7 @@ function TVModePageContent() {
       if (!followerSyncedRef.current) {
         followerSyncedRef.current = true;
         setFollowerSynced(true);
-        console.log(
+        tvLog(
           '[tv] Secondary synced at',
           localT.toFixed(2),
           's',
@@ -548,7 +565,7 @@ function TVModePageContent() {
       }
       lastFollowerSeekAtRef.current = nowMs;
       pendingSeekMeasureRef.current = true;
-      console.log('[tv] Conform seek', {
+      tvLog('[tv] Conform seek', {
         reason,
         from: localT.toFixed(2),
         to: target.toFixed(2),
@@ -576,7 +593,7 @@ function TVModePageContent() {
       if (ahead >= -LOCK_OK_MAX_SEC && ahead <= -LOCK_OK_MIN_SEC) {
         lockPhaseRef.current = false;
         lockSeekCountRef.current = 0;
-        console.log('[tv] Anchor lock OK', {
+        tvLog('[tv] Anchor lock OK', {
           errMs: (ahead * 1000).toFixed(0),
         });
         return;
@@ -747,7 +764,7 @@ function TVModePageContent() {
     // Load host user ID
     if (storedUserId) {
       setTvUserId(storedUserId);
-      console.log('[tv] Loaded host user ID from localStorage:', storedUserId);
+      tvLog('[tv] Loaded host user ID from localStorage:', storedUserId);
     }
 
     // Generate or load unique TV ID
@@ -756,9 +773,9 @@ function TVModePageContent() {
       // Generate new UUID for this TV
       currentTvId = uuidv4();
       localStorage.setItem('tv_id', currentTvId);
-      console.log('[tv] Generated new TV ID:', currentTvId);
+      tvLog('[tv] Generated new TV ID:', currentTvId);
     } else {
-      console.log('[tv] Loaded TV ID from localStorage:', currentTvId);
+      tvLog('[tv] Loaded TV ID from localStorage:', currentTvId);
     }
     setTvId(currentTvId);
 
@@ -769,13 +786,13 @@ function TVModePageContent() {
       // Priority 1: Resolve code to roomId
       if (codeParam) {
         const code = codeParam.toUpperCase();
-        console.log('[tv] Resolving code:', code);
+        tvLog('[tv] Resolving code:', code);
         try {
           const response = await fetch(`/api/rooms/code/${code}`);
           if (response.ok) {
             const data = await response.json();
             roomId = data.room.id as string;
-            console.log('[tv] Resolved code to roomId:', roomId);
+            tvLog('[tv] Resolved code to roomId:', roomId);
             // Save to localStorage for future loads
             localStorage.setItem('tv_room_id', roomId);
           } else {
@@ -825,7 +842,7 @@ function TVModePageContent() {
 
       // Cleanup previous polling if roomId changed
       if (pollingIntervalRef.current && roomIdRef.current !== roomId) {
-        console.log('[tv] Room ID changed, cleaning up previous polling');
+        tvLog('[tv] Room ID changed, cleaning up previous polling');
         clearInterval(pollingIntervalRef.current);
         pollingIntervalRef.current = null;
       }
@@ -850,8 +867,11 @@ function TVModePageContent() {
   }, [codeParam, roomIdParam]);
 
   // Leave page warning (v4.3)
+  const allowUnloadRef = useRef(false);
+
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (allowUnloadRef.current) return;
       e.preventDefault();
       e.returnValue = ''; // Required for Chrome
       return 'Are you sure you want to leave? This will close the TV display.';
@@ -865,6 +885,8 @@ function TVModePageContent() {
   const playerDurationRef = useRef(0);
   const ytPlayerStateRef = useRef<number | null>(null);
   const bannerLoggedSongRef = useRef<string | null>(null);
+  const watchdogLastTimeRef = useRef(0);
+  const watchdogLastAdvanceAtRef = useRef(Date.now());
 
   // Reset progress when the playing queue item changes (YouTube remounts don't clear parent state)
   useEffect(() => {
@@ -884,6 +906,56 @@ function TVModePageContent() {
   useEffect(() => {
     if (duration > 0) playerDurationRef.current = duration;
   }, [duration]);
+
+  // Stall watchdog (constrained Smart TVs only): if playhead stops advancing while
+  // a song should be playing, reload once (max every 2 min). Late-join sync recovers.
+  useEffect(() => {
+    if (!constrainedTv) return;
+
+    const STALL_MS = 20_000;
+    const CHECK_MS = 5_000;
+    const RELOAD_COOLDOWN_MS = 120_000;
+    const STORAGE_KEY = 'kara_tv_watchdog_reload_at';
+
+    watchdogLastTimeRef.current = playerTimeRef.current;
+    watchdogLastAdvanceAtRef.current = Date.now();
+
+    const timer = setInterval(() => {
+      const t = playerTimeRef.current;
+      if (t > watchdogLastTimeRef.current + 0.25) {
+        watchdogLastTimeRef.current = t;
+        watchdogLastAdvanceAtRef.current = Date.now();
+        return;
+      }
+
+      const shouldBePlaying =
+        !!currentSongRef.current &&
+        isPlaying &&
+        !needsUserInteraction &&
+        (!isPrimaryTVRef.current ? followerSyncedRef.current : true);
+
+      if (!shouldBePlaying) {
+        watchdogLastAdvanceAtRef.current = Date.now();
+        return;
+      }
+
+      if (Date.now() - watchdogLastAdvanceAtRef.current < STALL_MS) return;
+
+      try {
+        const last = Number(sessionStorage.getItem(STORAGE_KEY) || '0');
+        if (Date.now() - last < RELOAD_COOLDOWN_MS) return;
+        sessionStorage.setItem(STORAGE_KEY, String(Date.now()));
+      } catch {
+        // sessionStorage may be unavailable — still attempt one reload
+      }
+
+      console.warn('[tv] Stall watchdog: playhead frozen >20s — reloading');
+      allowUnloadRef.current = true;
+      window.location.reload();
+    }, CHECK_MS);
+
+    return () => clearInterval(timer);
+  }, [constrainedTv, isPlaying, needsUserInteraction, currentSong?.id]);
 
   // Up Next banner: last 90s. Wall-clock blended with player time so YT pause/buffer
   // cannot freeze remaining (prod logs: timeRemaining stuck at ~34s while state=PAUSED).
@@ -935,7 +1007,7 @@ function TVModePageContent() {
         if (!visible && timeRemaining <= 90) {
           if (bannerLoggedSongRef.current !== currentSong.id) {
             bannerLoggedSongRef.current = currentSong.id;
-            console.log('[tv] Up Next banner on', {
+            tvLog('[tv] Up Next banner on', {
               title: upNext.title,
               singer: upNext.user_name,
               timeRemaining,
@@ -1056,12 +1128,12 @@ function TVModePageContent() {
       pollingIntervalRef.current = null;
     }
 
-    console.log(`[tv] Starting polling fallback (${interval}ms interval)`);
+    tvLog(`[tv] Starting polling fallback (${interval}ms interval)`);
     refreshState(roomId);
     pollingIntervalRef.current = setInterval(() => {
       const currentRoomId = roomIdRef.current;
       if (currentRoomId) {
-        console.log('[tv] Polling refreshState');
+        tvLog('[tv] Polling refreshState');
         refreshState(currentRoomId);
       }
     }, interval);
@@ -1076,12 +1148,12 @@ function TVModePageContent() {
       sseUnsubRef.current = null;
     }
 
-    console.log('[tv] Setting up SSE realtime for room:', roomId);
+    tvLog('[tv] Setting up SSE realtime for room:', roomId);
     let errorCount = 0;
 
     const unsub = connectRoomRealtime(roomId, {
       onReady: () => {
-        console.log('[tv] ✅ SSE realtime connected');
+        tvLog('[tv] ✅ SSE realtime connected');
         errorCount = 0;
         reconnectAttemptsRef.current = 0;
         if (pollingIntervalRef.current) {
@@ -1171,7 +1243,7 @@ function TVModePageContent() {
             const data = await response.json();
             isPrimary = data.is_primary;
             setIsPrimaryTV(isPrimary);
-            console.log('[tv] Registered as', isPrimary ? 'PRIMARY' : 'SECONDARY', 'TV');
+            tvLog('[tv] Registered as', isPrimary ? 'PRIMARY' : 'SECONDARY', 'TV');
           }
         } catch (err) {
           console.error('[tv] Failed to register TV:', err);
@@ -1195,9 +1267,9 @@ function TVModePageContent() {
       lastPostedAnchorRef.current = null;
       lastAnchorPostAtRef.current = 0;
       if (isPrimary) {
-        console.log('[tv] ✅ Primary — clock source for room');
+        tvLog('[tv] ✅ Primary — clock source for room');
       } else {
-        console.log('[tv] Secondary — paused until primary anchor');
+        tvLog('[tv] Secondary — paused until primary anchor');
       }
       setJoinedMidSong(false);
       initialEntryIdRef.current = null;
@@ -1242,10 +1314,10 @@ function TVModePageContent() {
       return;
     }
     
-    console.log('[tv] Manual advance triggered');
+    tvLog('[tv] Manual advance triggered');
     try {
       await api.advancePlayback(room.id, getTvAdvanceOpts());
-      console.log('[tv] /advance succeeded (manual)');
+      tvLog('[tv] /advance succeeded (manual)');
     } catch (err: any) {
       console.error('[tv] Failed to advance manually:', err);
       setError('Failed to skip to next song');
@@ -1259,9 +1331,13 @@ function TVModePageContent() {
   const handleTimeUpdate = useCallback(() => {
     const currentVideo = videoRef.current;
     if (currentVideo && isFinite(currentVideo.currentTime) && currentVideo.currentTime >= 0) {
+      // Keep banner/watchdog timing ref live even when state updates are skipped below
+      playerTimeRef.current = currentVideo.currentTime;
       if (isPrimaryTVRef.current) {
         handlePrimaryTick(currentVideo.currentTime);
       }
+      // Secondaries render no transport bar — skip per-tick re-render (refs above still updated)
+      if (!isPrimaryTVRef.current) return;
       // Always update - this is what fullscreen uses
       setCurrentTime(currentVideo.currentTime);
     }
@@ -1275,7 +1351,7 @@ function TVModePageContent() {
     setError('Playback error - skipping to next song');
 
     if (!isPrimaryTVRef.current) {
-      console.log('[tv] Secondary TV — not advancing after error');
+      tvLog('[tv] Secondary TV — not advancing after error');
       return;
     }
     
@@ -1284,7 +1360,7 @@ function TVModePageContent() {
       try {
         const id = typeof window !== 'undefined' ? localStorage.getItem('tv_id') : null;
         await api.advancePlayback(latestRoom.id, id ? { tvId: id } : {});
-        console.log('[tv] /advance succeeded after error');
+        tvLog('[tv] /advance succeeded after error');
         setTimeout(() => setError(''), 3000);
       } catch (err) {
         console.error('[tv] Failed to advance after error:', err);
@@ -1296,11 +1372,11 @@ function TVModePageContent() {
    * Handle video ended event - stable callback for both addEventListener and onEnded prop
    */
   const handleEnded = useCallback(async () => {
-    console.log('[tv] onEnded fired');
+    tvLog('[tv] onEnded fired');
     
     // Prevent double-firing (both addEventListener and onEnded prop might fire)
     if (isAdvancingRef.current) {
-      console.log('[tv] onEnded already processing, ignoring duplicate event');
+      tvLog('[tv] onEnded already processing, ignoring duplicate event');
       return;
     }
     
@@ -1327,18 +1403,18 @@ function TVModePageContent() {
 
     // Only primary TV advances — secondaries follow via Realtime
     if (!isPrimaryTVRef.current) {
-      console.log('[tv] Secondary TV onEnded — waiting for primary to advance');
+      tvLog('[tv] Secondary TV onEnded — waiting for primary to advance');
       return;
     }
     
     // Mark as processing to prevent double-firing
     isAdvancingRef.current = true;
     
-    console.log('[tv] onEnded verified - calling /advance for room:', latestRoom.id, 'queue item:', playingQueueItemId);
+    tvLog('[tv] onEnded verified - calling /advance for room:', latestRoom.id, 'queue item:', playingQueueItemId);
     try {
       const id = typeof window !== 'undefined' ? localStorage.getItem('tv_id') : null;
       await api.advancePlayback(latestRoom.id, id ? { tvId: id } : {});
-      console.log('[tv] /advance succeeded');
+      tvLog('[tv] /advance succeeded');
       playingQueueItemIdRef.current = null;
       currentVideoSrcRef.current = null;
       if (latestRoom.id) {
@@ -1362,11 +1438,11 @@ function TVModePageContent() {
    */
   useEffect(() => {
     if (!videoRef.current) {
-      console.log('[tv] Video effect: no video ref');
+      tvLog('[tv] Video effect: no video ref');
       return;
     }
     if (!currentSong?.song?.media_url) {
-      console.log('[tv] Video effect: no media_url');
+      tvLog('[tv] Video effect: no media_url');
       return;
     }
 
@@ -1378,7 +1454,7 @@ function TVModePageContent() {
     // This ensures we reload when a different queue item (even with same media_url) becomes current
     // Also reload if playingQueueItemIdRef is null (after advance, before new song starts)
     if (currentVideoSrcRef.current === mediaUrl && playingQueueItemIdRef.current === queueItemId && playingQueueItemIdRef.current !== null) {
-      console.log('[tv] Video URL and queue item ID unchanged, skipping reload:', mediaUrl, queueItemId);
+      tvLog('[tv] Video URL and queue item ID unchanged, skipping reload:', mediaUrl, queueItemId);
       return;
     }
 
@@ -1388,7 +1464,7 @@ function TVModePageContent() {
     const wasMuted = !isPrimaryTVRef.current;
 
     // Update tracked URL and queue item ID, then reload
-    console.log('[tv] set video src:', mediaUrl, 'for queue item:', queueItemId);
+    tvLog('[tv] set video src:', mediaUrl, 'for queue item:', queueItemId);
     currentVideoSrcRef.current = mediaUrl;
     playingQueueItemIdRef.current = queueItemId;
     // Reset time tracking when new video loads
@@ -1411,18 +1487,18 @@ function TVModePageContent() {
       currentVideo.volume = currentVolume;
       currentVideo.muted = wasMuted;
       
-      console.log('[tv] Video loaded, attempting to play for queue item:', queueItemId, 'volume:', currentVolume, 'muted:', wasMuted);
+      tvLog('[tv] Video loaded, attempting to play for queue item:', queueItemId, 'volume:', currentVolume, 'muted:', wasMuted);
       // After media_url change: set video.src, load(), attempt play()
       // Use setTimeout to ensure video is fully ready (fixes autoplay timing issue)
       setTimeout(() => {
         // v4.7.1: Check lock to prevent race with manual play/pause button
         if (playbackLockRef.current) {
-          console.log('[tv] Skipping auto-play, playback operation in progress');
+          tvLog('[tv] Skipping auto-play, playback operation in progress');
           return;
         }
         playbackLockRef.current = true;
         currentVideo.play().then(() => {
-          console.log('[tv] Play() succeeded for queue item:', queueItemId);
+          tvLog('[tv] Play() succeeded for queue item:', queueItemId);
           // Mark this queue item as the one actually playing
           playingQueueItemIdRef.current = queueItemId;
           // Final volume restore after playback starts (for iOS)
@@ -1432,7 +1508,7 @@ function TVModePageContent() {
           console.error('[tv] Failed to play video:', err);
           if (err.name === 'NotAllowedError') {
             // Autoplay blocked - show overlay requiring one click then retry play()
-            console.log('[tv] Autoplay blocked - showing user interaction overlay');
+            tvLog('[tv] Autoplay blocked - showing user interaction overlay');
             setNeedsUserInteraction(true);
             setHasUserInteracted(false);
           } else {
@@ -1453,7 +1529,7 @@ function TVModePageContent() {
       const currentVideo = videoRef.current;
       if (!currentVideo) return;
       
-      console.log('Video started playing');
+      tvLog('Video started playing');
       setIsPlaying(true);
       setNeedsUserInteraction(false);
       setError('');
@@ -1473,7 +1549,7 @@ function TVModePageContent() {
       const currentVideo = videoRef.current;
       if (!currentVideo) return;
       
-      console.log('Video paused');
+      tvLog('Video paused');
       setIsPlaying(false);
       // Update current time when paused
       setCurrentTime(currentVideo.currentTime);
@@ -1493,7 +1569,7 @@ function TVModePageContent() {
         try {
           const id = typeof window !== 'undefined' ? localStorage.getItem('tv_id') : null;
           await api.advancePlayback(latestRoom.id, id ? { tvId: id } : {});
-          console.log('[tv] /advance succeeded after error');
+          tvLog('[tv] /advance succeeded after error');
         } catch (err) {
           console.error('[tv] Failed to advance after error:', err);
         }
@@ -1507,7 +1583,7 @@ function TVModePageContent() {
         const offset = seekOffsetRef.current;
         if (offset > 2 && currentVideo.duration && offset < currentVideo.duration - 1) {
           currentVideo.currentTime = offset;
-          console.log('[tv] HTML5 seeked to', offset, 's for multi-TV sync');
+          tvLog('[tv] HTML5 seeked to', offset, 's for multi-TV sync');
         }
       }
     };
@@ -1520,7 +1596,7 @@ function TVModePageContent() {
     video.addEventListener('ended', handleEnded);
     video.addEventListener('error', handleError);
     
-    console.log('[tv] Video event listeners attached, currentSong:', currentSong?.id);
+    tvLog('[tv] Video event listeners attached, currentSong:', currentSong?.id);
 
     // Set volume
     video.volume = volume;
@@ -1651,7 +1727,7 @@ function TVModePageContent() {
             videoUrl={currentSong.youtube_url}
             onReady={() => {
               playingQueueItemIdRef.current = currentSong.id;
-              console.log('[TV] YouTube player ready, tracking queue item:', currentSong.id);
+              tvLog('[TV] YouTube player ready, tracking queue item:', currentSong.id);
               // Secondary: conform to held anchor, or fetch last anchor for late-join
               if (!isPrimaryTVRef.current) {
                 if (!followerSyncedRef.current) {
@@ -1700,6 +1776,8 @@ function TVModePageContent() {
               if (isPrimaryTVRef.current && Number.isFinite(current)) {
                 handlePrimaryTick(current);
               }
+              // Secondaries render no transport bar — skip per-tick re-render (refs above still updated)
+              if (!isPrimaryTVRef.current) return;
               // Throttle React state updates — full TV tree re-render every 250ms kills Smart TVs
               const now = Date.now();
               if (now - lastUiTimeUpdateRef.current < 1000) return;
@@ -1803,9 +1881,9 @@ function TVModePageContent() {
             if (videoRef.current && !playbackLockRef.current) {
               playbackLockRef.current = true; // v4.7.1: Lock to prevent race conditions
               try {
-                console.log('[tv] User interaction - retrying play()');
+                tvLog('[tv] User interaction - retrying play()');
                 await videoRef.current.play();
-                console.log('[tv] Play() succeeded after user interaction');
+                tvLog('[tv] Play() succeeded after user interaction');
                 setHasUserInteracted(true);
                 setNeedsUserInteraction(false);
               } catch (err) {
@@ -1960,57 +2038,79 @@ function TVModePageContent() {
         </div>
       )}
 
-      {/* Up Next Flying Banner — key remounts marquee so CSS animation never stalls mid-flight */}
+      {/* Up Next banner — flying marquee on modern browsers; static pill on constrained TVs */}
       {showUpNextBanner && upNext && (
-        <div
-          className="kara-upnext-track"
-          style={{
-            position: 'absolute',
-            top: '1.25rem',
-            left: 0,
-            right: 0,
-            zIndex: 3500,
-            pointerEvents: 'none',
-          }}
-        >
-          <div key={`upnext-${upNext.id}`} className="kara-upnext-marquee">
-            <div className="kara-upnext-pill">
-              <span style={{ fontSize: '2rem' }}>🎵</span>
-              <span style={{ textTransform: 'uppercase', letterSpacing: '0.1em', fontWeight: 900 }}>UP NEXT:</span>
+        constrainedTv ? (
+          <div className="kara-tv-static-banner">
+            <div className="kara-tv-static-pill kara-tv-static-pill--upnext">
+              <span style={{ textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 900 }}>UP NEXT:</span>
               <span>{upNext.title || 'Unknown Song'}</span>
-              <span style={{ fontSize: '1.8rem' }}>👤</span>
+              <span>·</span>
               <span>{upNext.user_name || 'Guest'}</span>
             </div>
           </div>
-        </div>
+        ) : (
+          <div
+            className="kara-upnext-track"
+            style={{
+              position: 'absolute',
+              top: '1.25rem',
+              left: 0,
+              right: 0,
+              zIndex: 3500,
+              pointerEvents: 'none',
+            }}
+          >
+            <div key={`upnext-${upNext.id}`} className="kara-upnext-marquee">
+              <div className="kara-upnext-pill">
+                <span style={{ fontSize: '2rem' }}>🎵</span>
+                <span style={{ textTransform: 'uppercase', letterSpacing: '0.1em', fontWeight: 900 }}>UP NEXT:</span>
+                <span>{upNext.title || 'Unknown Song'}</span>
+                <span style={{ fontSize: '1.8rem' }}>👤</span>
+                <span>{upNext.user_name || 'Guest'}</span>
+              </div>
+            </div>
+          </div>
+        )
       )}
 
-      {/* Singer intro flying banner — 3 passes at new song start */}
+      {/* Singer intro — flying 3× on modern browsers; static pill (8s timer) on constrained TVs */}
       {showIntroBanner && currentSong && (
-        <div
-          className="kara-intro-track"
-          style={{
-            position: 'absolute',
-            top: '1.25rem',
-            left: 0,
-            right: 0,
-            zIndex: 3500,
-            pointerEvents: 'none',
-          }}
-        >
-          <div
-            key={`intro-${currentSong.id}`}
-            className="kara-intro-marquee"
-            onAnimationEnd={() => setShowIntroBanner(false)}
-          >
-            <div className="kara-intro-pill">
-              <span style={{ textTransform: 'uppercase', letterSpacing: '0.1em', fontWeight: 900 }}>NOW PLAYING</span>
+        constrainedTv ? (
+          <div className="kara-tv-static-banner">
+            <div className="kara-tv-static-pill kara-tv-static-pill--intro">
+              <span style={{ textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 900 }}>NOW PLAYING</span>
               <span>{currentSong.title || 'Unknown Song'}</span>
-              <span style={{ fontSize: '1.8rem' }}>👤</span>
+              <span>·</span>
               <span>{currentSong.user_name || 'Guest'}</span>
             </div>
           </div>
-        </div>
+        ) : (
+          <div
+            className="kara-intro-track"
+            style={{
+              position: 'absolute',
+              top: '1.25rem',
+              left: 0,
+              right: 0,
+              zIndex: 3500,
+              pointerEvents: 'none',
+            }}
+          >
+            <div
+              key={`intro-${currentSong.id}`}
+              className="kara-intro-marquee"
+              onAnimationEnd={() => setShowIntroBanner(false)}
+            >
+              <div className="kara-intro-pill">
+                <span style={{ textTransform: 'uppercase', letterSpacing: '0.1em', fontWeight: 900 }}>NOW PLAYING</span>
+                <span>{currentSong.title || 'Unknown Song'}</span>
+                <span style={{ fontSize: '1.8rem' }}>👤</span>
+                <span>{currentSong.user_name || 'Guest'}</span>
+              </div>
+            </div>
+          </div>
+        )
       )}
 
       {/* Primary transport bar — always visible while a song is loaded (YouTube + HTML5) */}
@@ -2303,7 +2403,7 @@ function TVModePageContent() {
                   return;
                 }
                 await api.advancePlayback(room.id, getTvAdvanceOpts());
-                console.log('[tv] Manual start triggered');
+                tvLog('[tv] Manual start triggered');
               } catch (err) {
                 console.error('[tv] Failed to start playback:', err);
               }

@@ -331,3 +331,39 @@ select {
   font-weight: bold;
 }
 
+/* Constrained Smart TV: static corner/center pills — no animation, no box-shadow */
+.kara-tv-static-banner {
+  position: absolute;
+  top: 1.25rem;
+  left: 0;
+  right: 0;
+  z-index: 3500;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.kara-tv-static-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.75rem;
+  max-width: 90vw;
+  padding: 0.75rem 1.5rem;
+  border-radius: 12px;
+  font-size: 1.25rem;
+  font-weight: bold;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kara-tv-static-pill--upnext {
+  background: rgba(0, 200, 0, 0.95);
+  color: #000;
+}
+
+.kara-tv-static-pill--intro {
+  background: rgba(0, 140, 220, 0.95);
+  color: #fff;
+}
+
